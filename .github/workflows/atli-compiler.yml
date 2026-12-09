@@ -1,0 +1,50 @@
+# Builds the Atli C# compiler and attaches it to a release. See eng/atli/README.md.
+name: Atli compiler
+
+on:
+  push:
+    tags:
+      - 'atli-*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build and release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.100'
+
+      - name: Build the compiler
+        run: |
+          set -euo pipefail
+          revision="${GITHUB_REF_NAME##*-}"
+          [[ "$GITHUB_REF_TYPE" == tag ]] || revision=0
+          eng/atli/build-compiler.sh "$revision"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: atli-csc
+          path: |
+            artifacts/atli/*.tar.gz
+            artifacts/atli/*.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" artifacts/atli/*.tar.gz artifacts/atli/*.tar.gz.sha256 \
+            --title "$GITHUB_REF_NAME" \
+            --notes "The Atli C# compiler for the .NET SDK named in the tag. Output is byte-identical to that SDK's compiler; see eng/atli/README.md."

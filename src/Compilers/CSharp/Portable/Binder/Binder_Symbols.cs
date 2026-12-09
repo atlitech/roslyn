@@ -1806,11 +1806,13 @@ namespace Microsoft.CodeAnalysis.CSharp
         /// </returns>
         internal static bool ReportUseSite(Symbol symbol, BindingDiagnosticBag diagnostics, SyntaxNode node)
         {
+            AtliDependencies.Record(node.SyntaxTree, symbol);
             return diagnostics.ReportUseSite(symbol, node);
         }
 
         internal static bool ReportUseSite(Symbol symbol, BindingDiagnosticBag diagnostics, SyntaxToken token)
         {
+            AtliDependencies.Record(token.SyntaxTree, symbol);
             return diagnostics.ReportUseSite(symbol, token);
         }
 
@@ -1822,6 +1824,7 @@ namespace Microsoft.CodeAnalysis.CSharp
         /// </returns>
         internal static bool ReportUseSite(Symbol symbol, BindingDiagnosticBag diagnostics, Location location)
         {
+            AtliDependencies.Record(location.SourceTree, symbol);
             return diagnostics.ReportUseSite(symbol, location);
         }
 
