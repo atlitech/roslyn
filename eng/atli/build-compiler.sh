@@ -111,6 +111,30 @@ grep -q "using command line tool by design" "$work/compiler-false.log" || {
     echo "the build without the compiler server did not run the compiler directly" >&2
     exit 1
 }
+# Analysis reuse through the compiler server: the first compile writes its state, and a compile
+# after one file changes reuses the other file's analysis.
+reuse="$work/app/obj/Debug/net11.0/app.dll.atli-reuse"
+echo 'static class Other { internal static int Value() => 1; }' >"$work/app/Other.cs"
+mkdir -p "$reuse"
+echo "log=$work/reuse.log" >"$reuse/options"
+for text in ok changed; do
+    echo "System.Console.WriteLine(\"$text\" + Other.Value());" >"$work/app/Program.cs"
+    (cd "$work/app" && dotnet build -nodeReuse:false -p:UseSharedCompilation=true -v:q >"$work/reuse-$text.log" 2>&1) || {
+        tail -n 40 "$work/reuse-$text.log" >&2
+        echo "the toolset could not build the project with analysis reuse on" >&2
+        exit 1
+    }
+    [[ -s "$reuse/state" ]] || {
+        echo "a compile with analysis reuse on wrote no state" >&2
+        exit 1
+    }
+done
+grep -Eq $'\treused=[1-9]' "$work/reuse.log" || {
+    cat "$work/reuse.log" >&2
+    echo "the second compile reused no analysis" >&2
+    exit 1
+}
+
 # The smoke build's server would otherwise outlive this script by its idle timeout.
 pkill -f "$out/bincore/VBCSCompiler" || true
 
