@@ -18,10 +18,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Read the SDK version
+        id: sdk
+        run: |
+          set -euo pipefail
+          source eng/atli/sdk.env
+          echo "version=$ATLI_SDK_VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '11.0.100'
+          dotnet-version: ${{ steps.sdk.outputs.version }}
 
       - name: Build the compiler
         run: |

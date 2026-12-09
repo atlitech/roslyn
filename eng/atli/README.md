@@ -49,6 +49,7 @@ The task finds the compiler beside itself, so the compiler server keeps working.
 
 ## Moving to a new SDK
 
-Find the Roslyn commit of the new SDK (`src/source-manifest.json` in dotnet/dotnet at the SDK's
-tag), create `atli/sdk-<version>` there, replay the commits, update `sdk.env` from
-`csc -version` of the new SDK, and rebuild.
+`csc -version` of the new SDK prints the compiler version and, in parentheses, the dotnet/dotnet
+commit the SDK was built from. That commit's `src/source-manifest.json` names the Roslyn commit.
+Create `atli/sdk-<version>` there, replay the Atli commits, update `sdk.env` from the version
+string and the SDK's `Roslyn/bincore/csc.runtimeconfig.json`, and rebuild.
