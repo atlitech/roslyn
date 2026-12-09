@@ -135,6 +135,38 @@ grep -Eq $'\treused=[1-9]' "$work/reuse.log" || {
     exit 1
 }
 
+# Verify mode must notice a record that is wrong. A file with three analyzer warnings is compiled,
+# its entry in the record is rewritten to say the file was clean, and the next compile, in verify
+# mode, has to report the warnings the record hides.
+cat >"$work/app/Warn.cs" <<'SOURCE'
+public static class Warn
+{
+    public static string Lower(string text) => text.ToLower();
+}
+SOURCE
+reuse_build() {
+    (cd "$work/app" && dotnet build -nodeReuse:false -p:UseSharedCompilation=true -p:AnalysisLevel=latest-all -v:q >"$work/reuse-$1.log" 2>&1) || {
+        tail -n 40 "$work/reuse-$1.log" >&2
+        echo "the toolset could not build the project for the verify check ($1)" >&2
+        exit 1
+    }
+}
+reuse_build warn
+grep -q $'^T\t[0-9a-f]*\t0\t.*Warn\.cs\tCA' "$reuse/state" || {
+    echo "the record does not hold the analyzer warnings in Warn.cs" >&2
+    exit 1
+}
+awk -F'\t' -v OFS='\t' '$1 == "T" && $4 ~ /Warn\.cs$/ { $3 = "1"; $5 = ""; $6 = "" } { print }' "$reuse/state" >"$work/state.tampered"
+cp "$work/state.tampered" "$reuse/state"
+printf 'log=%s\nverify=1\n' "$work/verify.log" >"$reuse/options"
+echo 'System.Console.WriteLine("verified" + Other.Value());' >"$work/app/Program.cs"
+reuse_build verify
+grep -q $'^MISMATCH\t.*\tskipped-analyzers\t.*Warn\.cs\t' "$work/verify.log" || {
+    cat "$work/verify.log" >&2
+    echo "verify mode did not report the warnings a wrong record hides" >&2
+    exit 1
+}
+
 # The smoke build's server would otherwise outlive this script by its idle timeout.
 pkill -f "$out/bincore/VBCSCompiler" || true
 

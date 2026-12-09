@@ -143,6 +143,13 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         /// </summary>
         private readonly bool _verify;
 
+        /// <summary>
+        /// Verify mode also hashes everything each tree binds to and compares it with the baseline's. That
+        /// measures how exact the reuse rule is; it costs about as much as the compile, and whether reuse
+        /// would have been wrong is already answered by the diagnostics.
+        /// </summary>
+        private readonly bool _verifySemantics;
+
         /// <summary>Per tree: the baseline entry that allowed its reuse, or else one with the same text.</summary>
         private readonly OldTree?[] _before;
         private readonly string? _logPath;
@@ -170,9 +177,10 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         }
 
         private AtliAnalysisReuse(string directory, int tier, string header, string globals, ImmutableArray<SyntaxTree> trees, string[] checksums, Dictionary<string, ulong> names, HashSet<SyntaxTree> reusable,
-            HashSet<string> vocabulary, HashSet<string> declaredTypes, ReferenceNameSource referenceNames, bool verify, OldTree?[] before, string? logPath)
+            HashSet<string> vocabulary, HashSet<string> declaredTypes, ReferenceNameSource referenceNames, bool verify, bool verifySemantics, OldTree?[] before, string? logPath)
         {
             _verify = verify;
+            _verifySemantics = verify && verifySemantics;
             _before = before;
             _logPath = logPath;
             _directory = directory;
@@ -241,7 +249,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         /// Reads the baselines in <paramref name="directory"/> and decides which trees to reuse. A successful
         /// compile then writes its own state there, as the file <c>state</c>.
         /// </summary>
-        internal static AtliAnalysisReuse? Create(string directory, int tier, string header, ImmutableArray<SyntaxTree> trees, AtliReuseHost host, string? logPath, bool verify, bool debug, string? namesDirectory)
+        internal static AtliAnalysisReuse? Create(string directory, int tier, string header, ImmutableArray<SyntaxTree> trees, AtliReuseHost host, string? logPath, bool verify, bool verifySemantics, bool debug, string? namesDirectory)
         {
             var watch = Stopwatch.StartNew();
             var facts = new AtliTreeFacts?[trees.Length];
@@ -397,14 +405,14 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             {
                 try
                 {
-                    File.AppendAllText(logPath, $"{label}\ttier={tier}{(verify ? " verify" : "")}\ttrees={trees.Length}\treused={reusable.Count}\tchangedNames={first?.ChangedNames ?? 0}\tchangedDefinitions={first?.ChangedDefinitions ?? 0}\tchangedReferences={first?.ChangedReferences ?? 0}\tbaselines={used}\tprepareMs={watch.ElapsedMilliseconds}\tfactsMs={factsMs}\tloadMs={loadMs}\tevaluateMs={evaluateMs}\t{(first is null ? "no earlier state" : first.Reason)}\n");
+                    File.AppendAllText(logPath, $"{label}\ttier={tier}{(verify ? (verifySemantics ? " verify semantics" : " verify") : "")}\ttrees={trees.Length}\treused={reusable.Count}\tchangedNames={first?.ChangedNames ?? 0}\tchangedDefinitions={first?.ChangedDefinitions ?? 0}\tchangedReferences={first?.ChangedReferences ?? 0}\tbaselines={used}\tprepareMs={watch.ElapsedMilliseconds}\tfactsMs={factsMs}\tloadMs={loadMs}\tevaluateMs={evaluateMs}\t{(first is null ? "no earlier state" : first.Reason)}\n");
                 }
                 catch (IOException)
                 {
                 }
             }
 
-            return new AtliAnalysisReuse(directory, tier, header, globals, trees, checksums, names, reusable, vocabulary, declaredTypes, referenceNames, verify, before, logPath);
+            return new AtliAnalysisReuse(directory, tier, header, globals, trees, checksums, names, reusable, vocabulary, declaredTypes, referenceNames, verify, verifySemantics, before, logPath);
         }
 
         /// <summary>What one baseline says about each tree of this compilation.</summary>
@@ -793,7 +801,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         {
             var watch = Stopwatch.StartNew();
             var semantics = new string[_trees.Length];
-            if (_verify)
+            if (_verifySemantics)
             {
                 Parallel.For(0, _trees.Length, i => semantics[i] = host.Semantics(_trees[i]));
             }
@@ -935,7 +943,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 var localKeys = Keys(local, tree);
                 var otherKeys = Keys(other, tree);
                 text.Append("T\t").Append(_checksums[i]).Append('\t').Append(dirty.Contains(tree) ? '0' : '1').Append('\t').Append(tree.FilePath).Append('\t').Append(localKeys).Append('\t').Append(otherKeys).Append('\t').Append(semantics[i] ?? "").Append('\t').Append(dependencies[i]).Append('\t').Append(involved[i]).Append('\n');
-                if (_verify && _before[i] is { } before && before.Semantics.Length > 0)
+                if (_verifySemantics && _before[i] is { } before && before.Semantics.Length > 0)
                 {
                     sameText++;
                     var changed = before.Semantics != semantics[i];
@@ -952,7 +960,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 if (_verify && _reusable.Contains(tree) && _before[i] is { } old)
                 {
                     compared++;
-                    if (old.Semantics.Length > 0 && old.Semantics != semantics[i])
+                    if (_verifySemantics && old.Semantics.Length > 0 && old.Semantics != semantics[i])
                     {
                         log.Append("MISMATCH\t").Append(Path.GetFileName(_directory)).Append("\tsemantics\t").Append(tree.FilePath).Append('\n');
                     }

@@ -1646,7 +1646,8 @@ namespace Microsoft.CodeAnalysis
         /// Atli fork: analysis reuse is on when the directory <c>&lt;output file&gt;.atli-reuse</c> exists beside the
         /// output. It holds the compile's own previous state (<c>state</c>), other baselines
         /// (<c>baseline-*</c>) and an optional <c>options</c> file of <c>key=value</c> lines: <c>tier</c>,
-        /// <c>verify</c>, <c>debug</c>, <c>log</c> and <c>names</c>. Nothing comes from the environment or the
+        /// <c>verify</c> (<c>1</c>, or <c>semantics</c> to also compare what each tree binds to),
+        /// <c>debug</c>, <c>log</c> and <c>names</c>. Nothing comes from the environment or the
         /// command line, so the compiler server decides for each compilation as the compiler does, and the
         /// same command line compiles with or without reuse.
         /// </summary>
@@ -1748,7 +1749,7 @@ namespace Microsoft.CodeAnalysis
             }
 
             return AtliAnalysisReuse.Create(directory, tier, AtliAnalysisReuse.Hash64(header.ToString()).ToString("x16"), compilation.SyntaxTrees.ToImmutableArray(), CreateAtliReuseHost(compilation),
-                logPath: setting("log"), verify: setting("verify") == "1", debug: setting("debug") == "1", namesDirectory: setting("names"));
+                logPath: setting("log"), verify: setting("verify") is "1" or "semantics", verifySemantics: setting("verify") == "semantics", debug: setting("debug") == "1", namesDirectory: setting("names"));
         }
 
         // virtual for testing

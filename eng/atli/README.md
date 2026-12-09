@@ -47,7 +47,10 @@ Two things are part of that:
   `names=<directory>` keeps the names each version of a project reference declares, for every
   compile that uses the same compiler. Its files are named by what they describe and never change,
   so builds in any number of checkouts can share one directory. `verify=1` skips nothing and writes
-  to the `log` file every tree where reuse would have been wrong.
+  to the `log` file every tree where reuse would have been wrong: one where full analysis reports
+  other diagnostics than the baseline that allowed its reuse. It costs little more than a compile
+  without reuse. `verify=semantics` also hashes everything each tree binds to and compares that with
+  the baseline's, which measures how exact the reuse rule is and about doubles the compile.
 
 ## Building a release
 
