@@ -1372,14 +1372,51 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             return suppressedAnalyzers.Contains(analyzer);
         }
 
-        private ImmutableHashSet<DiagnosticAnalyzer> ComputeSuppressedAnalyzersForTree(SyntaxTree tree, SyntaxTreeOptionsProvider? options, CancellationToken cancellationToken)
+        /// <summary>
+        /// Atli fork: the diagnostic ids only analyzers that analysis reuse may skip report, and the ids any analyzer reports.
+        /// </summary>
+        internal (ImmutableHashSet<string> Reusable, ImmutableHashSet<string> All) AtliGetDiagnosticIds(int tier, CancellationToken cancellationToken)
         {
-            if (options is null)
+            var reusable = ImmutableHashSet.CreateBuilder<string>();
+            var kept = ImmutableHashSet.CreateBuilder<string>();
+            foreach (var analyzer in UnsuppressedAnalyzers)
             {
-                return ImmutableHashSet<DiagnosticAnalyzer>.Empty;
+                var skippable = tier >= 3 || (!CompilationEndAnalyzers.Contains(analyzer) && (tier >= 2 || !SymbolStartAnalyzers.Contains(analyzer)));
+                foreach (var descriptor in AnalyzerManager.GetSupportedDiagnosticDescriptors(analyzer, AnalyzerExecutor, cancellationToken))
+                {
+                    (skippable ? reusable : kept).Add(descriptor.Id);
+                }
             }
 
+            var all = reusable.ToImmutable().Union(kept);
+            reusable.ExceptWith(kept);
+            return (reusable.ToImmutable(), all);
+        }
+
+        private ImmutableHashSet<DiagnosticAnalyzer> ComputeSuppressedAnalyzersForTree(SyntaxTree tree, SyntaxTreeOptionsProvider? options, CancellationToken cancellationToken)
+        {
+            // Atli fork: a tree whose analysis cannot have changed since an earlier clean compile runs no
+            // analyzer that looks at one piece of code at a time. An analyzer that follows a whole symbol or
+            // the whole compilation keeps every callback unless the reuse tier says otherwise.
             ImmutableHashSet<DiagnosticAnalyzer>.Builder? suppressedAnalyzersBuilder = null;
+            if (AtliAnalysisReuse.Current is { } reuse && reuse.IsReusable(tree))
+            {
+                foreach (var analyzer in UnsuppressedAnalyzers)
+                {
+                    if (reuse.Tier >= 3 ||
+                        (!CompilationEndAnalyzers.Contains(analyzer) && (reuse.Tier >= 2 || !SymbolStartAnalyzers.Contains(analyzer))))
+                    {
+                        suppressedAnalyzersBuilder ??= ImmutableHashSet.CreateBuilder<DiagnosticAnalyzer>();
+                        suppressedAnalyzersBuilder.Add(analyzer);
+                    }
+                }
+            }
+
+            if (options is null)
+            {
+                return suppressedAnalyzersBuilder != null ? suppressedAnalyzersBuilder.ToImmutable() : ImmutableHashSet<DiagnosticAnalyzer>.Empty;
+            }
+
             foreach (var analyzer in UnsuppressedAnalyzers)
             {
                 if (NonConfigurableAndCustomConfigurableAnalyzers.Contains(analyzer))

@@ -678,6 +678,7 @@ namespace Microsoft.CodeAnalysis.CSharp
             BinderFlags location)
         {
             RoslynDebug.Assert(symbol is object);
+            AtliDependencies.Record(node.SyntaxTree, symbol);
 
             RoslynDebug.Assert(symbol.Kind == SymbolKind.NamedType ||
                          symbol.Kind == SymbolKind.Field ||
@@ -743,6 +744,7 @@ namespace Microsoft.CodeAnalysis.CSharp
             NamedTypeSymbol? containingType,
             BinderFlags location)
         {
+            AtliDependencies.Record(node.SyntaxTree, symbol);
             if (diagnostics.DiagnosticBag is object)
             {
                 ReportDiagnosticsIfObsolete(diagnostics.DiagnosticBag, symbol, node, hasBaseReceiver, containingMember, containingType, location);

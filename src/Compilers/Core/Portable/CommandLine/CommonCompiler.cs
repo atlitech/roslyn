@@ -1232,6 +1232,9 @@ namespace Microsoft.CodeAnalysis
                 if (!analyzers.IsEmpty)
                 {
                     (analyzerCts, analyzerExceptionDiagnostics, analyzerDriver) = initializeAnalyzerDriver(analyzerOptions, ref compilation);
+
+                    // Atli fork: attaching the analyzers made a new compilation, the one that binds from here on.
+                    AtliAnalysisReuse.Current = CreateAtliAnalysisReuse(compilation);
                 }
             }
 
@@ -1537,6 +1540,13 @@ namespace Microsoft.CodeAnalysis
                 return;
             }
 
+            // Atli fork: the compile succeeded, so what it reported is what the next compile may reuse.
+            if (AtliAnalysisReuse.Current is { } atliReuse && analyzerDriver is not null)
+            {
+                var (reusableIds, analyzerIds) = analyzerDriver.AtliGetDiagnosticIds(atliReuse.Tier, cancellationToken);
+                atliReuse.Save(diagnostics.AsEnumerable(), reusableIds, analyzerIds, CreateAtliReuseHost(compilation));
+            }
+
             (CancellationTokenSource, DiagnosticBag, AnalyzerDriver) initializeAnalyzerDriver(AnalyzerOptions analyzerOptions, ref Compilation compilation)
             {
                 var analyzerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1563,6 +1573,142 @@ namespace Microsoft.CodeAnalysis
 
                 return (analyzerCts, analyzerExceptionDiagnostics, analyzerDriver);
             }
+        }
+
+        /// <summary>
+        /// Atli fork: reads what a syntax tree declares and mentions. A language that returns null takes no part in analysis reuse.
+        /// </summary>
+        private protected virtual AtliTreeFacts? GetAtliTreeFacts(SyntaxTree tree) => null;
+
+        /// <summary>
+        /// Atli fork, verification only: a hash of everything the tree binds to.
+        /// </summary>
+        private protected virtual string GetAtliSemanticFingerprint(Compilation compilation, SyntaxTree tree) => "";
+
+        /// <summary>
+        /// Atli fork: a recorded definition's lasting identity and a hash of its shape.
+        /// </summary>
+        private protected virtual (string Id, string Shape, string Types)? DescribeAtliDependency(object symbol) => null;
+
+        /// <summary>
+        /// Atli fork: the shape hash of the definition an identity names in the compilation, or null when it is gone.
+        /// </summary>
+        private protected virtual string? ResolveAtliShape(Compilation compilation, string id) => null;
+
+        /// <summary>
+        /// Atli fork: every name a referenced assembly declares, each with the shape of the declaration.
+        /// </summary>
+        private protected virtual void AddAtliReferenceNames(Compilation compilation, MetadataReference reference, List<(string Name, string Text)> names)
+        {
+        }
+
+        /// <summary>
+        /// Atli fork: a reference under an artifacts directory is the output of one of the repository's own projects.
+        /// </summary>
+        private static bool IsAtliProjectReference(MetadataReference reference)
+            => reference is PortableExecutableReference { FilePath: { } path } && path.Replace('\\', '/').Contains("/artifacts/");
+
+        private AtliReuseHost CreateAtliReuseHost(Compilation compilation)
+        {
+            var projects = ImmutableArray.CreateBuilder<(string, string, MetadataReference)>();
+            foreach (var reference in compilation.References)
+            {
+                if (IsAtliProjectReference(reference) && ((PortableExecutableReference)reference).GetMetadataNoCopy() is AssemblyMetadata assembly &&
+                    compilation.GetAssemblyOrModuleSymbol(reference) is IAssemblySymbol symbol)
+                {
+                    projects.Add((symbol.Name, assembly.GetModules()[0].GetModuleVersionId().ToString("N"), reference));
+                }
+            }
+
+            return new AtliReuseHost
+            {
+                Facts = GetAtliTreeFacts,
+                Semantics = tree => GetAtliSemanticFingerprint(compilation, tree),
+                Describe = DescribeAtliDependency,
+                Resolve = id => ResolveAtliShape(compilation, id),
+                ReferenceNames = (reference, names) => AddAtliReferenceNames(compilation, reference, names),
+                ProjectReferences = projects.ToImmutable(),
+                AssemblyName = compilation.AssemblyName ?? "",
+            };
+        }
+
+        /// <summary>
+        /// Atli fork: the language's options an analyzer result depends on.
+        /// </summary>
+        private protected virtual string GetAtliLanguageHeader() => "";
+
+        /// <summary>
+        /// Atli fork: analysis reuse is on when ATLI_ANALYSIS_REUSE_DIR names a directory for its state files.
+        /// </summary>
+        private AtliAnalysisReuse? CreateAtliAnalysisReuse(Compilation compilation)
+        {
+            var directory = Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_DIR");
+            if (string.IsNullOrEmpty(directory) || Arguments.SkipAnalyzers || Arguments.OutputFileName is null)
+            {
+                return null;
+            }
+
+            if (!int.TryParse(Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_TIER"), out var tier))
+            {
+                tier = 1;
+            }
+
+            var header = new System.Text.StringBuilder();
+            header.Append(typeof(CommonCompiler).Assembly.ManifestModule.ModuleVersionId).Append('|');
+            header.Append(GetAtliLanguageHeader()).Append('|');
+            var options = Arguments.CompilationOptions;
+            header.Append(options.GeneralDiagnosticOption).Append(options.WarningLevel).Append(options.OptimizationLevel).Append(options.CheckOverflow).Append(options.OutputKind).Append(options.ReportSuppressedDiagnostics).Append('|');
+            foreach (var pair in options.SpecificDiagnosticOptions.OrderBy(p => p.Key, StringComparer.Ordinal))
+            {
+                header.Append(pair.Key).Append('=').Append(pair.Value).Append(';');
+            }
+
+            header.Append('|');
+            foreach (var pair in Arguments.ParseOptions.Features.OrderBy(p => p.Key, StringComparer.Ordinal))
+            {
+                header.Append(pair.Key).Append('=').Append(pair.Value).Append(';');
+            }
+
+            header.Append('|').Append(string.Join(",", Arguments.ParseOptions.PreprocessorSymbolNames.OrderBy(n => n, StringComparer.Ordinal)));
+            header.Append('|').Append(Arguments.ReportAnalyzer).Append(Arguments.ErrorLogPath != null).Append('|');
+            foreach (var reference in Arguments.AnalyzerReferences)
+            {
+                header.Append(AtliAnalysisReuse.HashFile(reference.FilePath)).Append(';');
+            }
+
+            header.Append('|');
+            foreach (var path in Arguments.AnalyzerConfigPaths)
+            {
+                header.Append(path).Append('=').Append(AtliAnalysisReuse.HashFile(path)).Append(';');
+            }
+
+            header.Append('|');
+            foreach (var file in Arguments.AdditionalFiles)
+            {
+                header.Append(file.Path).Append('=').Append(AtliAnalysisReuse.HashFile(file.Path)).Append(';');
+            }
+
+            header.Append('|');
+            foreach (var reference in compilation.References)
+            {
+                // A project reference that changes is compared name by name. Any other reference that changes ends reuse.
+                if (IsAtliProjectReference(reference))
+                {
+                    continue;
+                }
+
+                if (reference is PortableExecutableReference pe && pe.GetMetadataNoCopy() is AssemblyMetadata assembly)
+                {
+                    header.Append(assembly.GetModules()[0].GetModuleVersionId()).Append(';');
+                }
+                else
+                {
+                    header.Append(reference.Display).Append(';');
+                }
+            }
+
+            var path2 = Path.Combine(directory, Arguments.OutputFileName + ".analysis-reuse");
+            return AtliAnalysisReuse.Create(path2, tier, AtliAnalysisReuse.Hash64(header.ToString()).ToString("x16"), compilation.SyntaxTrees.ToImmutableArray(), CreateAtliReuseHost(compilation), Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_LOG"), verify: Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_VERIFY") == "1");
         }
 
         // virtual for testing

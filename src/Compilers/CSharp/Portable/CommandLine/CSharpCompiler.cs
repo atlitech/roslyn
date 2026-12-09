@@ -373,6 +373,33 @@ namespace Microsoft.CodeAnalysis.CSharp
             }
         }
 
+        private protected override AtliTreeFacts? GetAtliTreeFacts(SyntaxTree tree)
+            => tree is CSharpSyntaxTree ? AtliCSharpTreeFacts.Compute(tree) : null;
+
+        private protected override string GetAtliSemanticFingerprint(Compilation compilation, SyntaxTree tree)
+        {
+            var dump = Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_DUMP");
+            var dumpPath = !string.IsNullOrEmpty(dump) && tree.FilePath.EndsWith(dump!.Split('=')[0], StringComparison.Ordinal) ? dump.Split('=')[1] : null;
+            return AtliCSharpSemanticFingerprint.Compute(compilation, tree, dumpPath);
+        }
+
+        private protected override (string Id, string Shape, string Types)? DescribeAtliDependency(object symbol)
+            => symbol is Symbol s ? AtliCSharpSemanticFingerprint.Describe(s.ISymbol) : null;
+
+        private protected override string? ResolveAtliShape(Compilation compilation, string id)
+            => AtliCSharpSemanticFingerprint.Resolve(compilation, id);
+
+        private protected override void AddAtliReferenceNames(Compilation compilation, MetadataReference reference, List<(string Name, string Text)> names)
+        {
+            if (compilation.GetAssemblyOrModuleSymbol(reference) is IAssemblySymbol assembly)
+            {
+                AtliCSharpSemanticFingerprint.AddReferenceNames(assembly, names);
+            }
+        }
+
+        private protected override string GetAtliLanguageHeader()
+            => $"{Arguments.ParseOptions.LanguageVersion}|{Arguments.ParseOptions.DocumentationMode}|{Arguments.CompilationOptions.NullableContextOptions}|{Arguments.CompilationOptions.AllowUnsafe}";
+
         private protected override GeneratorDriver CreateGeneratorDriver(string baseDirectory, ParseOptions parseOptions, ImmutableArray<ISourceGenerator> generators, AnalyzerConfigOptionsProvider analyzerConfigOptionsProvider, ImmutableArray<AdditionalText> additionalTexts, SourceHashAlgorithm checksumAlgorithm)
         {
             return CSharpGeneratorDriver.Create(generators, additionalTexts, (CSharpParseOptions)parseOptions, analyzerConfigOptionsProvider, driverOptions: new GeneratorDriverOptions(disabledOutputs: IncrementalGeneratorOutputKind.Host, baseDirectory: baseDirectory) { ChecksumAlgorithm = checksumAlgorithm });
