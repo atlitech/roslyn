@@ -1234,7 +1234,7 @@ namespace Microsoft.CodeAnalysis
                     (analyzerCts, analyzerExceptionDiagnostics, analyzerDriver) = initializeAnalyzerDriver(analyzerOptions, ref compilation);
 
                     // Atli fork: attaching the analyzers made a new compilation, the one that binds from here on.
-                    AtliAnalysisReuse.Current = CreateAtliAnalysisReuse(compilation);
+                    _atliReuse = CreateAtliAnalysisReuse(compilation);
                 }
             }
 
@@ -1541,7 +1541,7 @@ namespace Microsoft.CodeAnalysis
             }
 
             // Atli fork: the compile succeeded, so what it reported is what the next compile may reuse.
-            if (AtliAnalysisReuse.Current is { } atliReuse && analyzerDriver is not null)
+            if (_atliReuse is { } atliReuse && analyzerDriver is not null)
             {
                 var (reusableIds, analyzerIds) = analyzerDriver.AtliGetDiagnosticIds(atliReuse.Tier, cancellationToken);
                 atliReuse.Save(diagnostics.AsEnumerable(), reusableIds, analyzerIds, CreateAtliReuseHost(compilation));
@@ -1638,23 +1638,57 @@ namespace Microsoft.CodeAnalysis
         private protected virtual string GetAtliLanguageHeader() => "";
 
         /// <summary>
-        /// Atli fork: analysis reuse is on when ATLI_ANALYSIS_REUSE_DIR names a directory for its state files.
+        /// Atli fork: the analysis reuse state of this compiler's one compilation.
         /// </summary>
-        /// <summary>
-        /// Atli fork: analysis reuse keeps its state for one compilation per process, so the compiler
-        /// server, which runs several compilations at once, never uses it.
-        /// </summary>
-        internal virtual bool AtliAnalysisReuseSupported => true;
+        private AtliAnalysisReuse? _atliReuse;
 
+        /// <summary>
+        /// Atli fork: analysis reuse is on when the directory <c>&lt;output file&gt;.atli-reuse</c> exists beside the
+        /// output. It holds the compile's own previous state (<c>state</c>), other baselines
+        /// (<c>baseline-*</c>) and an optional <c>options</c> file of <c>key=value</c> lines: <c>tier</c>,
+        /// <c>verify</c>, <c>debug</c>, <c>log</c> and <c>names</c>. Nothing comes from the environment or the
+        /// command line, so the compiler server decides for each compilation as the compiler does, and the
+        /// same command line compiles with or without reuse.
+        /// </summary>
         private AtliAnalysisReuse? CreateAtliAnalysisReuse(Compilation compilation)
         {
-            var directory = Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_DIR");
-            if (!AtliAnalysisReuseSupported || string.IsNullOrEmpty(directory) || Arguments.SkipAnalyzers || Arguments.OutputFileName is null)
+            if (Arguments.SkipAnalyzers || Arguments.OutputFileName is null || string.IsNullOrEmpty(Arguments.OutputDirectory))
             {
                 return null;
             }
 
-            if (!int.TryParse(Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_TIER"), out var tier))
+            var directory = Path.Combine(Arguments.OutputDirectory, Arguments.OutputFileName + ".atli-reuse");
+            if (!Directory.Exists(directory))
+            {
+                return null;
+            }
+
+            var settings = new Dictionary<string, string>(StringComparer.Ordinal);
+            try
+            {
+                var file = Path.Combine(directory, "options");
+                if (File.Exists(file))
+                {
+                    foreach (var line in File.ReadAllLines(file))
+                    {
+                        var equals = line.IndexOf('=');
+                        if (equals > 0)
+                        {
+                            settings[line.Substring(0, equals).Trim()] = line.Substring(equals + 1).Trim();
+                        }
+                    }
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            string? setting(string key) => settings.TryGetValue(key, out var value) && value.Length > 0 ? value : null;
+
+            if (!int.TryParse(setting("tier"), out var tier))
             {
                 tier = 1;
             }
@@ -1713,8 +1747,8 @@ namespace Microsoft.CodeAnalysis
                 }
             }
 
-            var path2 = Path.Combine(directory, Arguments.OutputFileName + ".analysis-reuse");
-            return AtliAnalysisReuse.Create(path2, tier, AtliAnalysisReuse.Hash64(header.ToString()).ToString("x16"), compilation.SyntaxTrees.ToImmutableArray(), CreateAtliReuseHost(compilation), Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_LOG"), verify: Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_VERIFY") == "1");
+            return AtliAnalysisReuse.Create(directory, tier, AtliAnalysisReuse.Hash64(header.ToString()).ToString("x16"), compilation.SyntaxTrees.ToImmutableArray(), CreateAtliReuseHost(compilation),
+                logPath: setting("log"), verify: setting("verify") == "1", debug: setting("debug") == "1", namesDirectory: setting("names"));
         }
 
         // virtual for testing

@@ -9,6 +9,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
@@ -66,35 +67,61 @@ namespace Microsoft.CodeAnalysis.Diagnostics
     /// Atli fork. Skips analyzers on the syntax trees whose analysis cannot have changed since an
     /// earlier compile of the same project that reported nothing in them.
     ///
-    /// A tree is reused when all of these hold:
-    /// its text is the same; the earlier compile reported no diagnostic in it; the options, the
-    /// analyzers and the references that are not this repository's projects are the same; no name it
-    /// mentions gained, lost or changed a declaration, in this compilation or in a project reference
-    /// that changed; and every definition it bound to last time still has the same shape.
+    /// An earlier compile is a baseline: the state file a successful compile wrote. A compile reads
+    /// its own previous state and up to three more baselines put beside it, and a tree is reused when
+    /// any one of them allows it. Against one baseline a tree is reused when all of these hold:
+    /// its text is the same; the baseline reported no diagnostic in it; the options, the analyzers
+    /// and the references that are not this repository's projects are the same; no name it mentions
+    /// gained, lost or changed a declaration, in this compilation or in a project reference that
+    /// changed; and every definition it bound to in the baseline still has the same shape.
     ///
     /// The binder records the definitions each tree binds to as it compiles, so that part of the
-    /// state costs no extra binding. The state file holds the earlier compile's tree checksums, one
-    /// hash per declared name, and each recorded definition's shape. The names a project reference
-    /// declares are kept once per version of the reference, beside the state files.
+    /// state costs no extra binding. A state file holds its compile's tree checksums, one hash per
+    /// declared name, each recorded definition's shape, and, for each project reference, the
+    /// declarations the reference had under the names this project mentions. It is complete in
+    /// itself and is never changed once written, so any compile of the same project can use it,
+    /// whichever checkout or machine wrote it.
     /// </summary>
     internal sealed class AtliAnalysisReuse
     {
-        /// <summary>The compiler process runs one compilation.</summary>
-        internal static AtliAnalysisReuse? Current;
+        /// <summary>The most baselines one compile compares itself with.</summary>
+        private const int MaxBaselines = 4;
 
-        /// <summary>True while the binder should note what each tree binds to.</summary>
-        internal static volatile bool Recording;
+        /// <summary>What a compilation keeps for one of its trees: whose tree it is, and what the binder saw it bind to.</summary>
+        private sealed class TreeState
+        {
+            public readonly AtliAnalysisReuse Owner;
+            public readonly ConcurrentDictionary<object, byte> Bound = new ConcurrentDictionary<object, byte>();
 
-        private static readonly ConcurrentDictionary<SyntaxTree, ConcurrentDictionary<object, byte>> s_dependencies = new ConcurrentDictionary<SyntaxTree, ConcurrentDictionary<object, byte>>();
+            public TreeState(AtliAnalysisReuse owner)
+            {
+                Owner = owner;
+            }
+        }
+
+        /// <summary>
+        /// A process can run several compilations at once, as the compiler server does, so nothing is
+        /// kept per process: a tree belongs to one compilation and leads to that compilation's state.
+        /// </summary>
+        private static readonly ConditionalWeakTable<SyntaxTree, TreeState> s_trees = new ConditionalWeakTable<SyntaxTree, TreeState>();
+
+        private static volatile bool s_recording;
+
+        /// <summary>True once a compilation in this process uses analysis reuse: the binder then notes what trees bind to.</summary>
+        internal static bool Recording => s_recording;
+
+        /// <summary>The state of the compilation the tree belongs to, when that compilation uses analysis reuse.</summary>
+        internal static AtliAnalysisReuse? For(SyntaxTree tree)
+            => s_recording && s_trees.TryGetValue(tree, out var state) ? state.Owner : null;
 
         /// <summary>True the first time the tree is seen to bind to the definition.</summary>
         internal static bool Record(SyntaxTree tree, object definition)
-            => s_dependencies.GetOrAdd(tree, static _ => new ConcurrentDictionary<object, byte>()).TryAdd(definition, 0);
+            => s_trees.TryGetValue(tree, out var state) && state.Bound.TryAdd(definition, 0);
 
         /// <summary>1: analyzers with no symbol-start or compilation-end action. 2: also symbol-start. 3: every analyzer.</summary>
         internal readonly int Tier;
 
-        private readonly string _path;
+        private readonly string _directory;
         private readonly string _header;
         private readonly string _globals;
         private readonly ImmutableArray<SyntaxTree> _trees;
@@ -102,12 +129,22 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         private readonly Dictionary<string, ulong> _names;
         private readonly HashSet<SyntaxTree> _reusable;
 
+        /// <summary>Every name a tree of this compilation mentions.</summary>
+        private readonly HashSet<string> _vocabulary;
+
+        /// <summary>The types this compilation declares, by the name a member's owner is known by.</summary>
+        private readonly HashSet<string> _declaredTypes;
+
+        private readonly ReferenceNameSource _referenceNames;
+
         /// <summary>
         /// Verify mode skips nothing. It compares what full analysis reports in each tree reuse would have
-        /// kept with what the earlier compile reported there, and logs every difference.
+        /// kept with what the baseline that allowed it reported there, and logs every difference.
         /// </summary>
         private readonly bool _verify;
-        private readonly Dictionary<string, OldTree> _oldTrees;
+
+        /// <summary>Per tree: the baseline entry that allowed its reuse, or else one with the same text.</summary>
+        private readonly OldTree?[] _before;
         private readonly string? _logPath;
 
         private readonly struct OldTree
@@ -132,13 +169,13 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             }
         }
 
-        private AtliAnalysisReuse(string path, int tier, string header, string globals, ImmutableArray<SyntaxTree> trees, string[] checksums, Dictionary<string, ulong> names, HashSet<SyntaxTree> reusable,
-            bool verify, Dictionary<string, OldTree> oldTrees, string? logPath)
+        private AtliAnalysisReuse(string directory, int tier, string header, string globals, ImmutableArray<SyntaxTree> trees, string[] checksums, Dictionary<string, ulong> names, HashSet<SyntaxTree> reusable,
+            HashSet<string> vocabulary, HashSet<string> declaredTypes, ReferenceNameSource referenceNames, bool verify, OldTree?[] before, string? logPath)
         {
             _verify = verify;
-            _oldTrees = oldTrees;
+            _before = before;
             _logPath = logPath;
-            _path = path;
+            _directory = directory;
             Tier = tier;
             _header = header;
             _globals = globals;
@@ -146,6 +183,17 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             _checksums = checksums;
             _names = names;
             _reusable = reusable;
+            _vocabulary = vocabulary;
+            _declaredTypes = declaredTypes;
+            _referenceNames = referenceNames;
+
+            foreach (var tree in trees)
+            {
+                s_trees.Remove(tree);
+                s_trees.Add(tree, new TreeState(this));
+            }
+
+            s_recording = true;
         }
 
         internal bool IsReusable(SyntaxTree tree) => !_verify && _reusable.Contains(tree);
@@ -171,14 +219,31 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             var outer = typeKey.Substring(0, slash);
             return simple(outer.Substring(outer.LastIndexOf('/') + 1)) + "." + simple(typeKey.Substring(slash + 1));
         }
+        /// <summary>The compile's own previous state first, then the other baselines beside it, by name.</summary>
+        private static List<string> Baselines(string directory)
+        {
+            var paths = new List<string> { Path.Combine(directory, "state") };
+            try
+            {
+                paths.AddRange(Directory.GetFiles(directory, "baseline-*").OrderBy(p => p, StringComparer.Ordinal).Take(MaxBaselines - 1));
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
 
-        private static string ReferenceNamesPath(string statePath, string mvid)
-            => Path.Combine(Path.GetDirectoryName(statePath)!, "references", mvid + ".names");
+            return paths;
+        }
 
-        internal static AtliAnalysisReuse? Create(string path, int tier, string header, ImmutableArray<SyntaxTree> trees, AtliReuseHost host, string? logPath, bool verify)
+        /// <summary>
+        /// Reads the baselines in <paramref name="directory"/> and decides which trees to reuse. A successful
+        /// compile then writes its own state there, as the file <c>state</c>.
+        /// </summary>
+        internal static AtliAnalysisReuse? Create(string directory, int tier, string header, ImmutableArray<SyntaxTree> trees, AtliReuseHost host, string? logPath, bool verify, bool debug, string? namesDirectory)
         {
             var watch = Stopwatch.StartNew();
-            Recording = true;
             var facts = new AtliTreeFacts?[trees.Length];
             var checksums = new string[trees.Length];
             Parallel.For(0, trees.Length, i =>
@@ -191,6 +256,10 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             {
                 return null;
             }
+
+            var factsMs = watch.ElapsedMilliseconds;
+            long loadMs = 0;
+            long evaluateMs = 0;
 
             var closed = new HashSet<string>(facts.SelectMany(f => f!.ClosedTypes), StringComparer.Ordinal);
             var names = new Dictionary<string, ulong>(StringComparer.Ordinal);
@@ -226,91 +295,214 @@ namespace Microsoft.CodeAnalysis.Diagnostics
 
             globalParts.Sort(StringComparer.Ordinal);
             var globals = Hash64(string.Join("\n", globalParts)).ToString("x16");
+            var vocabulary = new HashSet<string>(StringComparer.Ordinal);
+            var declaredTypes = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var f in facts)
+            {
+                vocabulary.UnionWith(f!.Identifiers);
+                foreach (var type in f.Types)
+                {
+                    declaredTypes.Add(TypeLabel(type));
+                }
+            }
+
+            var label = Path.GetFileName(directory);
+            var referenceNames = new ReferenceNameSource(namesDirectory);
+            var resolved = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+            var candidate = new bool[trees.Length];
+            var before = new OldTree?[trees.Length];
+            var remaining = trees.Length;
+            var used = 0;
+            Evaluation? first = null;
+            foreach (var baseline in Baselines(directory))
+            {
+                var step = Stopwatch.StartNew();
+                if (remaining == 0 || !TryLoad(baseline, out var old))
+                {
+                    loadMs += step.ElapsedMilliseconds;
+                    continue;
+                }
+
+                loadMs += step.ElapsedMilliseconds;
+                step.Restart();
+                used++;
+                var evaluation = Evaluate(old, label, header, globals, names, facts, checksums, trees, host, referenceNames, resolved, verify, debug ? logPath : null);
+                evaluateMs += step.ElapsedMilliseconds;
+                first ??= evaluation;
+                for (var i = 0; i < trees.Length; i++)
+                {
+                    if (evaluation.Same[i] is not { } same)
+                    {
+                        continue;
+                    }
+
+                    if (evaluation.Allowed[i] && !candidate[i])
+                    {
+                        candidate[i] = true;
+                        before[i] = same;
+                        remaining--;
+                    }
+                    else if (before[i] is null)
+                    {
+                        before[i] = same;
+                    }
+                }
+            }
+
+            if (tier >= 2)
+            {
+                // An analyzer that follows a whole type must see all of its parts or none of them.
+                var parts = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+                for (var i = 0; i < trees.Length; i++)
+                {
+                    foreach (var type in facts[i]!.Types)
+                    {
+                        if (!parts.TryGetValue(type, out var list))
+                        {
+                            parts[type] = list = new List<int>();
+                        }
+
+                        list.Add(i);
+                    }
+                }
+
+                for (var again = true; again;)
+                {
+                    again = false;
+                    foreach (var list in parts.Values)
+                    {
+                        if (list.Count > 1 && list.Any(i => !candidate[i]) && list.Any(i => candidate[i]))
+                        {
+                            foreach (var i in list)
+                            {
+                                candidate[i] = false;
+                            }
+
+                            again = true;
+                        }
+                    }
+                }
+            }
 
             var reusable = new HashSet<SyntaxTree>();
-            var changedNames = 0;
-            var changedDefinitions = 0;
-            var changedReferences = 0;
-            var reason = "no earlier state";
-            if (TryLoad(path, out var old))
+            for (var i = 0; i < trees.Length; i++)
             {
-                reason = "";
-                if (old.Header != header)
+                if (candidate[i])
                 {
-                    reason = "options, analyzers or package references changed";
+                    reusable.Add(trees[i]);
                 }
-                else if (old.Globals != globals)
+            }
+
+            if (logPath != null)
+            {
+                try
                 {
-                    reason = "global usings or assembly attributes changed";
+                    File.AppendAllText(logPath, $"{label}\ttier={tier}{(verify ? " verify" : "")}\ttrees={trees.Length}\treused={reusable.Count}\tchangedNames={first?.ChangedNames ?? 0}\tchangedDefinitions={first?.ChangedDefinitions ?? 0}\tchangedReferences={first?.ChangedReferences ?? 0}\tbaselines={used}\tprepareMs={watch.ElapsedMilliseconds}\tfactsMs={factsMs}\tloadMs={loadMs}\tevaluateMs={evaluateMs}\t{(first is null ? "no earlier state" : first.Reason)}\n");
+                }
+                catch (IOException)
+                {
+                }
+            }
+
+            return new AtliAnalysisReuse(directory, tier, header, globals, trees, checksums, names, reusable, vocabulary, declaredTypes, referenceNames, verify, before, logPath);
+        }
+
+        /// <summary>What one baseline says about each tree of this compilation.</summary>
+        private sealed class Evaluation
+        {
+            /// <summary>Why the baseline allows nothing, or empty.</summary>
+            public string Reason = "";
+            public int ChangedNames;
+            public int ChangedDefinitions;
+            public int ChangedReferences;
+
+            /// <summary>Per tree: the baseline allows its reuse.</summary>
+            public readonly bool[] Allowed;
+
+            /// <summary>Per tree: the baseline's entry for it, when the text is the same.</summary>
+            public readonly OldTree?[] Same;
+
+            public Evaluation(int trees)
+            {
+                Allowed = new bool[trees];
+                Same = new OldTree?[trees];
+            }
+        }
+
+        private static Evaluation Evaluate(OldState old, string label, string header, string globals, Dictionary<string, ulong> names, AtliTreeFacts?[] facts, string[] checksums, ImmutableArray<SyntaxTree> trees,
+            AtliReuseHost host, ReferenceNameSource referenceNames, ConcurrentDictionary<string, string> resolved, bool verify, string? debugLogPath)
+        {
+            var result = new Evaluation(trees.Length);
+            for (var i = 0; i < trees.Length; i++)
+            {
+                if (old.Trees.TryGetValue(trees[i].FilePath, out var entry) && entry.Checksum == checksums[i])
+                {
+                    result.Same[i] = entry;
+                }
+            }
+
+            if (old.Header != header)
+            {
+                result.Reason = "options, analyzers or package references changed";
+                return result;
+            }
+
+            if (old.Globals != globals)
+            {
+                result.Reason = "global usings or assembly attributes changed";
+                return result;
+            }
+
+            // A project reference that changed brings the names whose declarations changed in it; one that
+            // appeared or went brings every name it declares. The baseline keeps a reference's declarations
+            // only under the names its own trees mention, and a tree with the same text mentions no other,
+            // so a name it does not keep reads as changed and touches no tree that can be reused.
+            var changed = new HashSet<string>(StringComparer.Ordinal);
+            var empty = new Dictionary<string, ulong>(StringComparer.Ordinal);
+            var current = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (referenceName, mvid, reference) in host.ProjectReferences)
+            {
+                current.Add(referenceName);
+                if (old.References.TryGetValue(referenceName, out var known) && known.Mvid == mvid)
+                {
+                    continue;
                 }
 
-                var changed = new HashSet<string>(StringComparer.Ordinal);
-                if (reason.Length == 0)
+                result.ChangedReferences++;
+                AddDifferences(known?.Names ?? empty, referenceNames.Get(mvid, reference, host), changed);
+            }
+
+            foreach (var pair in old.References)
+            {
+                if (!current.Contains(pair.Key))
                 {
-                    // A project reference that changed brings the names whose declarations changed in it; one that
-                    // appeared or went brings every name it declares.
-                    var empty = new Dictionary<string, ulong>(StringComparer.Ordinal);
-                    var current = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var (name, mvid, reference) in host.ProjectReferences)
+                    result.ChangedReferences++;
+                    AddDifferences(pair.Value.Names, empty, changed);
+                }
+            }
+
+            AddDifferences(old.Names, names, changed);
+            result.ChangedNames = changed.Count;
+
+            // A definition a tree bound to can change shape without any name the tree mentions changing:
+            // a type it reaches only through var gains an interface, say. When no declaration changed
+            // anywhere, no shape can have.
+            var changedIds = new HashSet<string>(StringComparer.Ordinal);
+            if (result.ChangedNames > 0 || result.ChangedReferences > 0)
+            {
+                var definitions = old.Definitions.ToArray();
+                var gone = new bool[definitions.Length];
+                Parallel.For(0, definitions.Length, i => gone[i] = resolved.GetOrAdd(definitions[i].Value.Id, id => host.Resolve(id) is { } shape ? Hash64(shape).ToString("x16") : "") != definitions[i].Value.Shape);
+                for (var i = 0; i < definitions.Length; i++)
+                {
+                    if (gone[i])
                     {
-                        current.Add(name);
-                        if (old.References.TryGetValue(name, out var oldMvid) && oldMvid == mvid)
-                        {
-                            continue;
-                        }
-
-                        changedReferences++;
-                        var before = oldMvid is null ? empty : LoadNames(ReferenceNamesPath(path, oldMvid));
-                        if (before is null)
-                        {
-                            reason = "a project reference changed and its earlier names are not recorded";
-                            break;
-                        }
-
-                        AddDifferences(before, ReferenceNames(path, mvid, reference, host), changed);
-                    }
-
-                    foreach (var pair in old.References)
-                    {
-                        if (reason.Length == 0 && !current.Contains(pair.Key))
-                        {
-                            changedReferences++;
-                            if (LoadNames(ReferenceNamesPath(path, pair.Value)) is { } before)
-                            {
-                                AddDifferences(before, empty, changed);
-                            }
-                            else
-                            {
-                                reason = "a project reference went and its names are not recorded";
-                            }
-                        }
+                        changedIds.Add(definitions[i].Key);
                     }
                 }
 
-                if (reason.Length == 0)
-                {
-                    AddDifferences(old.Names, names, changed);
-                    changedNames = changed.Count;
-
-                    // A definition a tree bound to can change shape without any name the tree mentions changing:
-                    // a type it reaches only through var gains an interface, say. When no declaration changed
-                    // anywhere, no shape can have.
-                    var changedIds = new HashSet<string>(StringComparer.Ordinal);
-                    if (changedNames > 0 || changedReferences > 0)
-                    {
-                        var definitions = old.Definitions.ToArray();
-                        var gone = new bool[definitions.Length];
-                        Parallel.For(0, definitions.Length, i => gone[i] = !(host.Resolve(definitions[i].Value.Id) is { } shape && Hash64(shape).ToString("x16") == definitions[i].Value.Shape));
-                        for (var i = 0; i < definitions.Length; i++)
-                        {
-                            if (gone[i])
-                            {
-                                changedIds.Add(definitions[i].Key);
-                            }
-                        }
-
-                        changedDefinitions = changedIds.Count;
-                    }
+                result.ChangedDefinitions = changedIds.Count;
+            }
 
                     // A changed type, delegate or extension method counts for every tree that mentions its name. A
                     // changed member counts only for a tree that also involves the member's type: one it names,
@@ -380,115 +572,57 @@ namespace Microsoft.CodeAnalysis.Diagnostics
 
                         return null;
                     }
+            var hits = new string?[trees.Length];
+            for (var i = 0; i < trees.Length; i++)
+            {
+                if (result.Same[i] is not { } before)
+                {
+                    continue;
+                }
 
-                    var candidate = new bool[trees.Length];
-                    var hits = new string?[trees.Length];
-                    for (var i = 0; i < trees.Length; i++)
+                hits[i] = nameHit(i, before);
+                result.Allowed[i] = (before.Clean || verify) && hits[i] is null
+                    && (changedIds.Count == 0 || !before.Dependencies.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Any(changedIds.Contains));
+            }
+
+            if (debugLogPath != null)
+            {
+                var byName = new Dictionary<string, int>(StringComparer.Ordinal);
+                var byDefinition = new Dictionary<string, int>(StringComparer.Ordinal);
+                for (var i = 0; i < trees.Length; i++)
+                {
+                    if (result.Same[i] is not { } before)
                     {
-                        if (!old.Trees.TryGetValue(trees[i].FilePath, out var before) || before.Checksum != checksums[i])
-                        {
-                            continue;
-                        }
-
-                        hits[i] = nameHit(i, before);
-                        candidate[i] = (before.Clean || verify) && hits[i] is null
-                            && (changedIds.Count == 0 || !before.Dependencies.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Any(changedIds.Contains));
+                        continue;
                     }
 
-                    if (tier >= 2)
+                    if (hits[i] is { } hit)
                     {
-                        // An analyzer that follows a whole type must see all of its parts or none of them.
-                        var parts = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-                        for (var i = 0; i < trees.Length; i++)
-                        {
-                            foreach (var type in facts[i]!.Types)
-                            {
-                                if (!parts.TryGetValue(type, out var list))
-                                {
-                                    parts[type] = list = new List<int>();
-                                }
-
-                                list.Add(i);
-                            }
-                        }
-
-                        for (var again = true; again;)
-                        {
-                            again = false;
-                            foreach (var list in parts.Values)
-                            {
-                                if (list.Count > 1 && list.Any(i => !candidate[i]) && list.Any(i => candidate[i]))
-                                {
-                                    foreach (var i in list)
-                                    {
-                                        candidate[i] = false;
-                                    }
-
-                                    again = true;
-                                }
-                            }
-                        }
+                        byName[hit] = byName.TryGetValue(hit, out var n) ? n + 1 : 1;
                     }
 
-                    for (var i = 0; i < trees.Length; i++)
+                    foreach (var key in before.Dependencies.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
                     {
-                        if (candidate[i])
+                        if (changedIds.Contains(key))
                         {
-                            reusable.Add(trees[i]);
-                        }
-                    }
-
-                    if (logPath != null && Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_DEBUG") == "1")
-                    {
-                        var byName = new Dictionary<string, int>(StringComparer.Ordinal);
-                        var byDefinition = new Dictionary<string, int>(StringComparer.Ordinal);
-                        for (var i = 0; i < trees.Length; i++)
-                        {
-                            if (!old.Trees.TryGetValue(trees[i].FilePath, out var before) || before.Checksum != checksums[i])
-                            {
-                                continue;
-                            }
-
-                            if (hits[i] is { } hit)
-                            {
-                                byName[hit] = byName.TryGetValue(hit, out var n) ? n + 1 : 1;
-                            }
-
-                            foreach (var key in before.Dependencies.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
-                            {
-                                if (changedIds.Contains(key))
-                                {
-                                    byDefinition[key] = byDefinition.TryGetValue(key, out var n) ? n + 1 : 1;
-                                }
-                            }
-                        }
-
-                        var debug = new StringBuilder();
-                        debug.Append("DEBUG-NAMES\t").Append(Path.GetFileName(path)).Append('\t').Append(string.Join(" ", byName.OrderByDescending(p => p.Value).Take(25).Select(p => p.Key + "=" + p.Value))).Append('\n');
-                        debug.Append("DEBUG-DEFINITIONS\t").Append(Path.GetFileName(path)).Append('\t').Append(string.Join(" ", byDefinition.OrderByDescending(p => p.Value).Take(25).Select(p => old.Definitions[p.Key].Id + "=" + p.Value))).Append('\n');
-                        try
-                        {
-                            File.AppendAllText(logPath, debug.ToString());
-                        }
-                        catch (IOException)
-                        {
+                            byDefinition[key] = byDefinition.TryGetValue(key, out var n) ? n + 1 : 1;
                         }
                     }
                 }
-            }
 
-            if (logPath != null)
-            {
+                var debug = new StringBuilder();
+                debug.Append("DEBUG-NAMES\t").Append(label).Append('\t').Append(string.Join(" ", byName.OrderByDescending(p => p.Value).Take(25).Select(p => p.Key + "=" + p.Value))).Append('\n');
+                debug.Append("DEBUG-DEFINITIONS\t").Append(label).Append('\t').Append(string.Join(" ", byDefinition.OrderByDescending(p => p.Value).Take(25).Select(p => old.Definitions[p.Key].Id + "=" + p.Value))).Append('\n');
                 try
                 {
-                    File.AppendAllText(logPath, $"{Path.GetFileName(path)}\ttier={tier}{(verify ? " verify" : "")}\ttrees={trees.Length}\treused={reusable.Count}\tchangedNames={changedNames}\tchangedDefinitions={changedDefinitions}\tchangedReferences={changedReferences}\tprepareMs={watch.ElapsedMilliseconds}\t{reason}\n");
+                    File.AppendAllText(debugLogPath, debug.ToString());
                 }
                 catch (IOException)
                 {
                 }
             }
 
-            return new AtliAnalysisReuse(path, tier, header, globals, trees, checksums, names, reusable, verify, old?.Trees ?? new Dictionary<string, OldTree>(StringComparer.Ordinal), logPath);
+            return result;
         }
 
         private static void AddDifferences(Dictionary<string, ulong> before, Dictionary<string, ulong> after, HashSet<string> changed)
@@ -509,33 +643,58 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 }
             }
         }
-
-        /// <summary>The names one version of a project reference declares, read from beside the state files or computed and kept there.</summary>
-        private static Dictionary<string, ulong> ReferenceNames(string statePath, string mvid, MetadataReference reference, AtliReuseHost host)
+        /// <summary>
+        /// The names each version of a project reference declares, by the reference's version id. A names
+        /// directory keeps them for every compile that uses the same compiler: a file there is named by
+        /// what it describes and never changes, so any number of compiles can share the directory.
+        /// </summary>
+        private sealed class ReferenceNameSource
         {
-            var file = ReferenceNamesPath(statePath, mvid);
-            if (LoadNames(file) is { } known)
+            private static readonly string s_format = typeof(AtliAnalysisReuse).Assembly.ManifestModule.ModuleVersionId.ToString("N").Substring(0, 12);
+
+            private readonly string? _directory;
+            private readonly Dictionary<string, Dictionary<string, ulong>> _known = new Dictionary<string, Dictionary<string, ulong>>(StringComparer.Ordinal);
+
+            public ReferenceNameSource(string? directory)
             {
-                return known;
+                _directory = string.IsNullOrEmpty(directory) ? null : Path.Combine(directory, s_format);
             }
 
-            var declared = new List<(string Name, string Text)>();
-            host.ReferenceNames(reference, declared);
-            var names = new Dictionary<string, ulong>(StringComparer.Ordinal);
-            foreach (var (name, text) in declared)
+            public Dictionary<string, ulong> Get(string mvid, MetadataReference reference, AtliReuseHost host)
             {
-                names.TryGetValue(name, out var sum);
-                names[name] = unchecked(sum + Hash64(text));
-            }
+                if (_known.TryGetValue(mvid, out var names))
+                {
+                    return names;
+                }
 
-            var content = new StringBuilder();
-            foreach (var pair in names)
-            {
-                content.Append(pair.Value.ToString("x16")).Append('\t').Append(pair.Key).Append('\n');
-            }
+                var file = _directory is null ? null : Path.Combine(_directory, mvid + ".names");
+                if (file != null && LoadNames(file) is { } kept)
+                {
+                    return _known[mvid] = kept;
+                }
 
-            WriteAtomically(file, content.ToString());
-            return names;
+                var declared = new List<(string Name, string Text)>();
+                host.ReferenceNames(reference, declared);
+                names = new Dictionary<string, ulong>(StringComparer.Ordinal);
+                foreach (var (name, text) in declared)
+                {
+                    names.TryGetValue(name, out var sum);
+                    names[name] = unchecked(sum + Hash64(text));
+                }
+
+                if (file != null)
+                {
+                    var content = new StringBuilder();
+                    foreach (var pair in names)
+                    {
+                        content.Append(pair.Value.ToString("x16")).Append('\t').Append(pair.Key).Append('\n');
+                    }
+
+                    WriteAtomically(file, content.ToString());
+                }
+
+                return _known[mvid] = names;
+            }
         }
 
         private static Dictionary<string, ulong>? LoadNames(string file)
@@ -564,13 +723,13 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 return null;
             }
         }
-
         private static void WriteAtomically(string file, string content)
         {
+            string? temp = null;
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                var temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(temp, content);
                 if (File.Exists(file))
                 {
@@ -578,6 +737,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 }
 
                 File.Move(temp, file);
+                temp = null;
             }
             catch (IOException)
             {
@@ -585,6 +745,43 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             catch (UnauthorizedAccessException)
             {
             }
+            finally
+            {
+                if (temp != null)
+                {
+                    try
+                    {
+                        File.Delete(temp);
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Whether a reference's declaration under <paramref name="key"/> can matter to a tree of this
+        /// compilation: a tree mentions the name, and for a member also involves its type.
+        /// </summary>
+        private bool Matters(string key, HashSet<string> owners)
+        {
+            var at = key.IndexOf("::", StringComparison.Ordinal);
+            if (at < 0)
+            {
+                return _vocabulary.Contains(key);
+            }
+
+            if (!_vocabulary.Contains(key.Substring(at + 2)))
+            {
+                return false;
+            }
+
+            var owner = key.Substring(0, at);
+            return owners.Contains(owner) || _vocabulary.Contains(owner.Substring(owner.LastIndexOf('.') + 1));
         }
 
         /// <summary>
@@ -594,6 +791,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         /// </summary>
         internal void Save(IEnumerable<Diagnostic> diagnostics, ImmutableHashSet<string> reusableIds, ImmutableHashSet<string> analyzerIds, AtliReuseHost host)
         {
+            var watch = Stopwatch.StartNew();
             var semantics = new string[_trees.Length];
             if (_verify)
             {
@@ -610,15 +808,15 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             var involved = new string[_trees.Length];
             Parallel.For(0, _trees.Length, i =>
             {
-                if (!s_dependencies.TryGetValue(_trees[i], out var bound))
+                if (!s_trees.TryGetValue(_trees[i], out var state) || state.Bound.IsEmpty)
                 {
                     dependencies[i] = involved[i] = "";
                     return;
                 }
 
-                var keys = new List<string>(bound.Count);
+                var keys = new List<string>(state.Bound.Count);
                 var types = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var definition in bound.Keys)
+                foreach (var definition in state.Bound.Keys)
                 {
                     var entry = described.GetOrAdd(definition, d =>
                     {
@@ -660,6 +858,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 involved[i] = string.Join(",", types);
             });
 
+            var describeMs = watch.ElapsedMilliseconds;
             var dirty = new HashSet<SyntaxTree>();
             var local = new Dictionary<SyntaxTree, List<string>>();
             var other = new Dictionary<SyntaxTree, List<string>>();
@@ -698,12 +897,26 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             var sameText = 0;
             var sameTextSemanticsChanged = 0;
             var keptThoughSemanticsSame = 0;
-            text.Append("atli-analysis-reuse 3\n");
+            text.Append("atli-analysis-reuse 4\n");
             text.Append("H\t").Append(_header).Append('\t').Append(_globals).Append('\n');
+
+            // A reference's declarations are kept under the names that can matter to a tree of this compile.
+            var owners = new HashSet<string>(_declaredTypes, StringComparer.Ordinal);
+            foreach (var types in involved)
+            {
+                owners.UnionWith(types.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries));
+            }
+
             foreach (var (name, mvid, reference) in host.ProjectReferences)
             {
                 text.Append("R\t").Append(mvid).Append('\t').Append(name).Append('\n');
-                ReferenceNames(_path, mvid, reference, host);
+                foreach (var pair in _referenceNames.Get(mvid, reference, host))
+                {
+                    if (Matters(pair.Key, owners))
+                    {
+                        text.Append("X\t").Append(pair.Value.ToString("x16")).Append('\t').Append(pair.Key).Append('\n');
+                    }
+                }
             }
 
             foreach (var pair in _names)
@@ -722,7 +935,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 var localKeys = Keys(local, tree);
                 var otherKeys = Keys(other, tree);
                 text.Append("T\t").Append(_checksums[i]).Append('\t').Append(dirty.Contains(tree) ? '0' : '1').Append('\t').Append(tree.FilePath).Append('\t').Append(localKeys).Append('\t').Append(otherKeys).Append('\t').Append(semantics[i] ?? "").Append('\t').Append(dependencies[i]).Append('\t').Append(involved[i]).Append('\n');
-                if (_verify && _oldTrees.TryGetValue(tree.FilePath, out var before) && before.Checksum == _checksums[i] && before.Semantics.Length > 0)
+                if (_verify && _before[i] is { } before && before.Semantics.Length > 0)
                 {
                     sameText++;
                     var changed = before.Semantics != semantics[i];
@@ -736,22 +949,22 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                     }
                 }
 
-                if (_verify && _reusable.Contains(tree) && _oldTrees.TryGetValue(tree.FilePath, out var old))
+                if (_verify && _reusable.Contains(tree) && _before[i] is { } old)
                 {
                     compared++;
                     if (old.Semantics.Length > 0 && old.Semantics != semantics[i])
                     {
-                        log.Append("MISMATCH\t").Append(Path.GetFileName(_path)).Append("\tsemantics\t").Append(tree.FilePath).Append('\n');
+                        log.Append("MISMATCH\t").Append(Path.GetFileName(_directory)).Append("\tsemantics\t").Append(tree.FilePath).Append('\n');
                     }
 
                     if (old.Local != localKeys)
                     {
-                        log.Append("MISMATCH\t").Append(Path.GetFileName(_path)).Append("\tskipped-analyzers\t").Append(tree.FilePath).Append('\t').Append(Difference(old.Local, localKeys)).Append('\n');
+                        log.Append("MISMATCH\t").Append(Path.GetFileName(_directory)).Append("\tskipped-analyzers\t").Append(tree.FilePath).Append('\t').Append(Difference(old.Local, localKeys)).Append('\n');
                     }
 
                     if (old.Other != otherKeys)
                     {
-                        log.Append("MISMATCH\t").Append(Path.GetFileName(_path)).Append("\tkept-analyzers\t").Append(tree.FilePath).Append('\t').Append(Difference(old.Other, otherKeys)).Append('\n');
+                        log.Append("MISMATCH\t").Append(Path.GetFileName(_directory)).Append("\tkept-analyzers\t").Append(tree.FilePath).Append('\t').Append(Difference(old.Other, otherKeys)).Append('\n');
                     }
                 }
             }
@@ -760,14 +973,25 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             {
                 if (_verify && _logPath != null)
                 {
-                    File.AppendAllText(_logPath, log.ToString() + $"VERIFIED\t{Path.GetFileName(_path)}\tcompared={compared}\tsameText={sameText}\tsameTextSemanticsChanged={sameTextSemanticsChanged}\tanalyzedThoughSemanticsSame={keptThoughSemanticsSame}\tdiagnostics={local.Values.Sum(l => l.Count) + other.Values.Sum(l => l.Count)}\tdefinitions={described.Count}\tunfindable={unfindable}\n");
+                    File.AppendAllText(_logPath, log.ToString() + $"VERIFIED\t{Path.GetFileName(_directory)}\tcompared={compared}\tsameText={sameText}\tsameTextSemanticsChanged={sameTextSemanticsChanged}\tanalyzedThoughSemanticsSame={keptThoughSemanticsSame}\tdiagnostics={local.Values.Sum(l => l.Count) + other.Values.Sum(l => l.Count)}\tdefinitions={described.Count}\tunfindable={unfindable}\n");
                 }
             }
             catch (IOException)
             {
             }
 
-            WriteAtomically(_path, text.ToString());
+            var buildMs = watch.ElapsedMilliseconds;
+            WriteAtomically(Path.Combine(_directory, "state"), text.ToString());
+            try
+            {
+                if (_logPath != null)
+                {
+                    File.AppendAllText(_logPath, $"SAVED\t{Path.GetFileName(_directory)}\tsaveMs={watch.ElapsedMilliseconds}\tdescribeMs={describeMs}\tbuildMs={buildMs - describeMs}\tdefinitions={described.Count}\tchars={text.Length}\n");
+                }
+            }
+            catch (IOException)
+            {
+            }
         }
 
         private static string Difference(string before, string after)
@@ -783,10 +1007,22 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         {
             public string Header = "";
             public string Globals = "";
-            public readonly Dictionary<string, string> References = new Dictionary<string, string>(StringComparer.Ordinal);
+            public readonly Dictionary<string, OldReference> References = new Dictionary<string, OldReference>(StringComparer.Ordinal);
             public readonly Dictionary<string, ulong> Names = new Dictionary<string, ulong>(StringComparer.Ordinal);
             public readonly Dictionary<string, (string Shape, string Id)> Definitions = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
             public readonly Dictionary<string, OldTree> Trees = new Dictionary<string, OldTree>(StringComparer.Ordinal);
+        }
+
+        /// <summary>One project reference of a baseline: its version, and its declarations under the names the baseline's trees mention.</summary>
+        private sealed class OldReference
+        {
+            public readonly string Mvid;
+            public readonly Dictionary<string, ulong> Names = new Dictionary<string, ulong>(StringComparer.Ordinal);
+
+            public OldReference(string mvid)
+            {
+                Mvid = mvid;
+            }
         }
 
         private static bool TryLoad(string path, out OldState state)
@@ -806,12 +1042,35 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             {
                 return false;
             }
-
-            if (lines.Length < 2 || lines[0] != "atli-analysis-reuse 3")
+            catch (UnauthorizedAccessException)
             {
                 return false;
             }
 
+            if (lines.Length < 2 || lines[0] != "atli-analysis-reuse 4")
+            {
+                return false;
+            }
+
+            try
+            {
+                Parse(lines, state);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+
+            return state.Header.Length > 0;
+        }
+
+        private static void Parse(string[] lines, OldState state)
+        {
+            OldReference? reference = null;
             foreach (var line in lines)
             {
                 var parts = line.Split('\t');
@@ -822,7 +1081,10 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                         state.Globals = parts[2];
                         break;
                     case "R" when parts.Length == 3:
-                        state.References[parts[2]] = parts[1];
+                        state.References[parts[2]] = reference = new OldReference(parts[1]);
+                        break;
+                    case "X" when parts.Length == 3 && reference != null:
+                        reference.Names[parts[2]] = Convert.ToUInt64(parts[1], 16);
                         break;
                     case "N" when parts.Length == 3:
                         state.Names[parts[2]] = Convert.ToUInt64(parts[1], 16);
@@ -836,8 +1098,6 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                         break;
                 }
             }
-
-            return state.Header.Length > 0;
         }
 
         internal static ulong Hash64(string text)

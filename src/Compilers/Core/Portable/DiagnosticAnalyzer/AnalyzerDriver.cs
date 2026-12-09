@@ -1399,7 +1399,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             // analyzer that looks at one piece of code at a time. An analyzer that follows a whole symbol or
             // the whole compilation keeps every callback unless the reuse tier says otherwise.
             ImmutableHashSet<DiagnosticAnalyzer>.Builder? suppressedAnalyzersBuilder = null;
-            if (AtliAnalysisReuse.Current is { } reuse && reuse.IsReusable(tree))
+            if (AtliAnalysisReuse.For(tree) is { } reuse && reuse.IsReusable(tree))
             {
                 foreach (var analyzer in UnsuppressedAnalyzers)
                 {

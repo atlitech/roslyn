@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Diagnostics;
@@ -32,7 +33,11 @@ namespace Microsoft.CodeAnalysis.CSharp
             kindOptions: SymbolDisplayKindOptions.IncludeMemberKeyword | SymbolDisplayKindOptions.IncludeTypeKeyword,
             miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes | SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
 
-        private static readonly ConcurrentDictionary<ISymbol, string> s_shapes = new ConcurrentDictionary<ISymbol, string>(SymbolEqualityComparer.Default);
+        /// <summary>
+        /// A definition's shape, kept for as long as the definition lives: the compiler server runs many
+        /// compilations in one process, and a shape kept for good would keep each of them alive.
+        /// </summary>
+        private static readonly ConditionalWeakTable<ISymbol, string> s_shapes = new ConditionalWeakTable<ISymbol, string>();
 
         internal static string Compute(Compilation compilation, SyntaxTree tree, string? dumpPath)
         {
@@ -222,7 +227,7 @@ namespace Microsoft.CodeAnalysis.CSharp
             }
 
             // The use keeps its own spelling (type arguments, nullable annotation); the definition's shape is shared.
-            return symbol.ToDisplayString(s_format) + s_shapes.GetOrAdd(symbol.OriginalDefinition, static definition =>
+            return symbol.ToDisplayString(s_format) + s_shapes.GetValue(symbol.OriginalDefinition, static definition =>
             {
                 var text = new StringBuilder();
                 text.Append(" {").Append(definition.Kind).Append(' ').Append(definition.DeclaredAccessibility);

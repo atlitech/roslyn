@@ -38,8 +38,6 @@ namespace Microsoft.CodeAnalysis.CompilerServer
             return _metadataProvider;
         }
 
-        internal override bool AtliAnalysisReuseSupported => false;
-
         protected override int? CheckCache(
             Compilation compilation,
             ImmutableArray<DiagnosticAnalyzer> analyzers,

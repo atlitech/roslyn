@@ -19,14 +19,35 @@ Two things are part of that:
 
 ## What it changes
 
-- **Analysis reuse** (`AtliAnalysisReuse`, on when `ATLI_ANALYSIS_REUSE_DIR` names a directory for
-  its state). A syntax tree whose analysis cannot have changed since an earlier clean compile of the
-  same project runs no analyzer that looks at one piece of code at a time. The binder records the
-  declarations each tree binds to, so a tree is analyzed again when its text, a name it mentions, or
-  the shape of a declaration it bound to changes, in its own project or in a referenced one.
-  `ATLI_ANALYSIS_REUSE_VERIFY=1` skips nothing and logs every tree where reuse would have been wrong.
+- **Analysis reuse** (`AtliAnalysisReuse`). A syntax tree whose analysis cannot have changed since an
+  earlier clean compile of the same project runs no analyzer that looks at one piece of code at a
+  time. The binder records the declarations each tree binds to, so a tree is analyzed again when its
+  text, a name it mentions, or the shape of a declaration it bound to changes, in its own project or
+  in a referenced one.
 
-  The compiler server runs several compilations in one process and never reuses analysis.
+  It is on for a compilation when the directory `<output file>.atli-reuse` exists beside the output
+  (`obj/.../App.dll.atli-reuse` for `obj/.../App.dll`). Nothing comes from the environment or the
+  command line, so the compiler and the compiler server behave the same, and the same command line
+  compiles with or without reuse. The directory holds:
+
+  | File         | Written by   | What it is                                                             |
+  | ------------ | ------------ | ---------------------------------------------------------------------- |
+  | `state`      | the compiler | The state of the last successful compile here. Replaced by each one.   |
+  | `baseline-*` | the build    | States of other compiles of the same project, at most three, by name.  |
+  | `options`    | the build    | Optional `key=value` lines: `tier`, `verify`, `debug`, `log`, `names`. |
+
+  A state is one compile's record: its trees' checksums, its declared names, the shapes of the
+  definitions its trees bound to, and each project reference's declarations under the names the
+  project mentions. It is complete in itself and nothing in it depends on where it was written, so a
+  state from another checkout or machine is a valid baseline for the same project built at the same
+  paths. A compile reads `state` and the `baseline-*` files and reuses a tree when any one of them
+  allows it. A baseline that does not fit (other options, analyzers or packages, or an unreadable
+  file) allows nothing and costs only its reading.
+
+  `names=<directory>` keeps the names each version of a project reference declares, for every
+  compile that uses the same compiler. Its files are named by what they describe and never change,
+  so builds in any number of checkouts can share one directory. `verify=1` skips nothing and writes
+  to the `log` file every tree where reuse would have been wrong.
 
 ## Building a release
 
