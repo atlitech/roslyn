@@ -1640,10 +1640,16 @@ namespace Microsoft.CodeAnalysis
         /// <summary>
         /// Atli fork: analysis reuse is on when ATLI_ANALYSIS_REUSE_DIR names a directory for its state files.
         /// </summary>
+        /// <summary>
+        /// Atli fork: analysis reuse keeps its state for one compilation per process, so the compiler
+        /// server, which runs several compilations at once, never uses it.
+        /// </summary>
+        internal virtual bool AtliAnalysisReuseSupported => true;
+
         private AtliAnalysisReuse? CreateAtliAnalysisReuse(Compilation compilation)
         {
             var directory = Environment.GetEnvironmentVariable("ATLI_ANALYSIS_REUSE_DIR");
-            if (string.IsNullOrEmpty(directory) || Arguments.SkipAnalyzers || Arguments.OutputFileName is null)
+            if (!AtliAnalysisReuseSupported || string.IsNullOrEmpty(directory) || Arguments.SkipAnalyzers || Arguments.OutputFileName is null)
             {
                 return null;
             }
