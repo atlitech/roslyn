@@ -14,9 +14,8 @@ Two things are part of that:
 
 - The version string is the SDK compiler's own (`OFFICIAL_BUILD_ID` and `SOURCE_REVISION_ID` in
   `sdk.env`): a compile embeds it in its output.
-- The compiler runs on the newest installed .NET runtime, as the SDK's does
-  (`rollForward: LatestMajor` in `csc.runtimeconfig.json`): the runtime is part of what a compile
-  produces.
+- The compiler and the compiler server ask for the runtime the SDK's do (`ATLI_RUNTIME_VERSION` in
+  `sdk.env`, with `rollForward: Major`): the runtime is part of what a compile produces.
 
 ## What it changes
 
@@ -27,11 +26,26 @@ Two things are part of that:
   the shape of a declaration it bound to changes, in its own project or in a referenced one.
   `ATLI_ANALYSIS_REUSE_VERIFY=1` skips nothing and logs every tree where reuse would have been wrong.
 
+  The compiler server runs several compilations in one process and never reuses analysis.
+
 ## Building a release
 
-`eng/atli/build-compiler.sh` publishes the compiler for linux-x64 and writes
-`artifacts/atli/atli-csc-<sdk>-<revision>-linux-x64.tar.gz` with its SHA-256. Pushing a tag
+`eng/atli/build-compiler.sh` publishes the toolset for linux-x64 and writes
+`artifacts/atli/atli-compiler-<sdk>-<revision>-linux-x64.tar.gz` with its SHA-256. Pushing a tag
 `atli-<sdk>-<revision>` runs it in the `Atli compiler` workflow and attaches both to a release.
+
+The toolset has the layout of the SDK's `Roslyn` directory: the Csc build task
+(`Microsoft.Build.Tasks.CodeAnalysis.dll`) beside `bincore/`, which holds the compiler (`csc`) and
+the compiler server (`VBCSCompiler`). A build uses it by setting two MSBuild properties after the
+SDK's own, for example in `Directory.Build.targets`:
+
+```xml
+<RoslynTasksAssembly>$(Toolset)/Microsoft.Build.Tasks.CodeAnalysis.dll</RoslynTasksAssembly>
+<RoslynAssembliesPath>$(Toolset)/bincore</RoslynAssembliesPath>
+```
+
+The task finds the compiler beside itself, so the compiler server keeps working. Setting
+`CscToolPath` instead would run the compiler but turn the server off.
 
 ## Moving to a new SDK
 

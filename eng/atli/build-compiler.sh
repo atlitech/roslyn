@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Publishes the Atli C# compiler for linux-x64 and packs it with its SHA-256.
+# Publishes the Atli compiler toolset for linux-x64 and packs it with its SHA-256.
 #
 #   eng/atli/build-compiler.sh [revision]
 #
-# The revision (default 0) counts Atli releases on one SDK version.
+# The revision (default 0) counts Atli releases on one SDK version. The toolset has the layout of
+# the SDK's Roslyn directory, so MSBuild uses it as it uses the SDK's own:
+#
+#   Microsoft.Build.Tasks.CodeAnalysis.dll   the Csc build task
+#   bincore/csc, bincore/VBCSCompiler        the compiler and the compiler server
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -11,21 +15,41 @@ cd "$root"
 # shellcheck source=eng/atli/sdk.env
 source eng/atli/sdk.env
 revision="${1:-0}"
-name="atli-csc-${ATLI_SDK_VERSION}-${revision}-linux-x64"
+name="atli-compiler-${ATLI_SDK_VERSION}-${revision}-linux-x64"
 out="$root/artifacts/atli/$name"
-rm -rf "$out"
+stage="$root/artifacts/atli/stage"
+rm -rf "$out" "$stage"
+mkdir -p "$out/bincore"
 
-dotnet publish src/Compilers/CSharp/csc/AnyCpu/csc.csproj \
-    -c Release -f net10.0 -r linux-x64 --self-contained false -p:PublishReadyToRun=true -o "$out" \
-    -m:4 -nodeReuse:false -p:UseSharedCompilation=false \
-    -p:OfficialBuildId="$OFFICIAL_BUILD_ID" -p:DotNetSignType=real -p:SourceRevisionId="$SOURCE_REVISION_ID" -v:q
+build=(-c Release -f net10.0 -m:4 -nodeReuse:false -p:UseSharedCompilation=false
+    -p:OfficialBuildId="$OFFICIAL_BUILD_ID" -p:DotNetSignType=real -p:SourceRevisionId="$SOURCE_REVISION_ID" -v:q)
+for project in src/Compilers/CSharp/csc/AnyCpu/csc.csproj src/Compilers/Server/VBCSCompiler/AnyCpu/VBCSCompiler.csproj; do
+    dotnet publish "$project" "${build[@]}" -r linux-x64 --self-contained false -p:PublishReadyToRun=true -o "$out/bincore"
+done
+dotnet publish src/Compilers/Core/MSBuildTask/MSBuild/Microsoft.Build.Tasks.CodeAnalysis.csproj "${build[@]}" -o "$stage"
 
-# The SDK's compiler runs on the newest installed runtime; so does this one.
-sed -i 's/"rollForward": *"[A-Za-z]*"/"rollForward": "LatestMajor"/' "$out/csc.runtimeconfig.json"
-grep -q '"rollForward": "LatestMajor"' "$out/csc.runtimeconfig.json"
-find "$out" -name '*.pdb' -delete -o -name '*.xml' -delete
+# Of the task's publish output the SDK ships the task, its deps file and its resources; MSBuild
+# provides everything else the task loads.
+cp "$stage/Microsoft.Build.Tasks.CodeAnalysis.dll" "$stage/Microsoft.Build.Tasks.CodeAnalysis.deps.json" "$out/"
+for resources in "$stage"/*/Microsoft.Build.Tasks.CodeAnalysis.resources.dll; do
+    locale="$(basename "$(dirname "$resources")")"
+    mkdir -p "$out/$locale"
+    cp "$resources" "$out/$locale/"
+done
+rm -rf "$stage"
 
-version="$("$out/csc" -version)"
+# The SDK's compiler and server ask for the SDK's own runtime; so do these. The runtime is part
+# of what a compile produces.
+for tool in csc VBCSCompiler; do
+    config="$out/bincore/$tool.runtimeconfig.json"
+    sed -i -e 's/"version": *"[0-9.]*"/"version": "'"$ATLI_RUNTIME_VERSION"'"/' \
+        -e 's/"rollForward": *"[A-Za-z]*"/"rollForward": "Major"/' "$config"
+    grep -q "\"version\": \"$ATLI_RUNTIME_VERSION\"" "$config"
+    grep -q '"rollForward": "Major"' "$config"
+done
+find "$out" \( -name '*.pdb' -o -name '*.xml' \) -delete
+
+version="$("$out/bincore/csc" -version)"
 if [[ "$version" != "$ATLI_COMPILER_VERSION" ]]; then
     echo "the built compiler reports '$version', not the SDK compiler's '$ATLI_COMPILER_VERSION'" >&2
     exit 1
@@ -38,11 +62,57 @@ framework="$(dirname "$(dotnet --list-runtimes | awk '$1 == "Microsoft.NETCore.A
 echo 'System.Console.WriteLine("ok");' >"$work/ok.cs"
 echo 'class C { int M() => "not an int"; }' >"$work/bad.cs"
 references=(-r:"$framework/System.Private.CoreLib.dll" -r:"$framework/System.Runtime.dll" -r:"$framework/System.Console.dll")
-"$out/csc" -nologo "${references[@]}" -out:"$work/ok.dll" "$work/ok.cs"
-if "$out/csc" -nologo "${references[@]}" -t:library -out:"$work/bad.dll" "$work/bad.cs" >/dev/null; then
+"$out/bincore/csc" -nologo "${references[@]}" -out:"$work/ok.dll" "$work/ok.cs"
+if "$out/bincore/csc" -nologo "${references[@]}" -t:library -out:"$work/bad.dll" "$work/bad.cs" >/dev/null; then
     echo "the built compiler accepted code it must refuse" >&2
     exit 1
 fi
+
+# A project built through the task and the compiler server, as MSBuild will use the toolset.
+mkdir "$work/app"
+cat >"$work/app/app.csproj" <<'PROJECT'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+</Project>
+PROJECT
+cat >"$work/app/Directory.Build.targets" <<PROJECT
+<Project>
+  <PropertyGroup>
+    <RoslynTasksAssembly>$out/Microsoft.Build.Tasks.CodeAnalysis.dll</RoslynTasksAssembly>
+    <RoslynAssembliesPath>$out/bincore</RoslynAssembliesPath>
+  </PropertyGroup>
+</Project>
+PROJECT
+echo '<Project />' >"$work/app/Directory.Build.props"
+echo '<Project />' >"$work/app/Directory.Packages.props"
+echo '{ "sdk": { "version": "'"$ATLI_SDK_VERSION"'", "rollForward": "disable" } }' >"$work/app/global.json"
+echo 'System.Console.WriteLine("ok");' >"$work/app/Program.cs"
+for shared in true false; do
+    log="$work/build-$shared.log"
+    (cd "$work/app" && RoslynCommandLineLogFile="$work/compiler-$shared.log" \
+        dotnet build -nodeReuse:false -p:UseSharedCompilation="$shared" --no-incremental -v:d >"$log" 2>&1) || {
+        tail -n 40 "$log" >&2
+        echo "the toolset could not build a project with UseSharedCompilation=$shared" >&2
+        exit 1
+    }
+    grep -q "PathToTool=$out/bincore/csc" "$work/compiler-$shared.log" || {
+        echo "the build with UseSharedCompilation=$shared did not use the toolset's compiler" >&2
+        exit 1
+    }
+done
+grep -q "server processed compilation" "$work/compiler-true.log" || {
+    echo "the toolset's compiler server did not compile the project" >&2
+    exit 1
+}
+grep -q "using command line tool by design" "$work/compiler-false.log" || {
+    echo "the build without the compiler server did not run the compiler directly" >&2
+    exit 1
+}
+# The smoke build's server would otherwise outlive this script by its idle timeout.
+pkill -f "$out/bincore/VBCSCompiler" || true
 
 tar -C "$root/artifacts/atli" -czf "$root/artifacts/atli/$name.tar.gz" "$name"
 (cd "$root/artifacts/atli" && sha256sum "$name.tar.gz" >"$name.tar.gz.sha256")
