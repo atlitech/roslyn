@@ -11,14 +11,15 @@
       variant when a baseline label is given). Prints median and best wall and CPU seconds, and each variant's best CPU against the first variant's.
 
 Environment: MB_WORKTREE (the Atli checkout), MB_TOOLSET (compiler toolset directory),
-MB_CORES (default 0-3), MB_OPTIONS_<LABEL> (extra reuse option lines, ';'-separated),
+MB_ROOT (the path the command lines name; default ATLI_BUILD_ROOT, and no sandbox when it is
+the checkout itself, as on a CI runner), MB_CORES (default 0-3), MB_OPTIONS_<LABEL> (extra reuse option lines, ';'-separated),
 MB_SWAP_<LABEL> ('old=>new' argument text replacements, ';'-separated).
 """
 import os, re, shutil, statistics, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKTREE = os.environ.get('MB_WORKTREE') or sys.exit('set MB_WORKTREE to an Atli checkout that has been built')
-ROOT = os.environ.get('ATLI_BUILD_ROOT', '/home/runner/_work/atli/atli')
+ROOT = os.environ.get('MB_ROOT') or os.environ.get('ATLI_BUILD_ROOT', '/home/runner/_work/atli/atli')
 TOOLSET = os.environ.get('MB_TOOLSET') or sys.exit('set MB_TOOLSET to a compiler toolset directory')
 CORES = os.environ.get('MB_CORES', '0-3')
 NUGET = os.environ.get('NUGET_PACKAGES', os.path.expanduser('~/.nuget/packages'))
@@ -28,6 +29,8 @@ REDIRECTED = ('/out:', '/refout:', '/doc:', '/pdb:', '/generatedfilesout:', '/er
 
 
 def sandbox(cwd, command, stdout=None, stderr=None):
+    if os.path.realpath(WORKTREE) == os.path.realpath(ROOT):  # a CI runner: the checkout is already at the fixed path
+        return subprocess.run(command, cwd=cwd, stdout=stdout, stderr=stderr)
     binds = ['--dev-bind', '/', '/', '--bind', WORKTREE, ROOT]
     if SANDBOX_NUGET:
         binds += ['--bind', NUGET, SANDBOX_NUGET]

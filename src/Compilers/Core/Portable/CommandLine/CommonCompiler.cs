@@ -1611,12 +1611,14 @@ namespace Microsoft.CodeAnalysis
         private AtliReuseHost CreateAtliReuseHost(Compilation compilation)
         {
             var projects = ImmutableArray.CreateBuilder<(string, string, MetadataReference)>();
+            var referenced = new Dictionary<string, ImmutableArray<string>>(StringComparer.Ordinal);
             foreach (var reference in compilation.References)
             {
                 if (IsAtliProjectReference(reference) && ((PortableExecutableReference)reference).GetMetadataNoCopy() is AssemblyMetadata assembly &&
                     compilation.GetAssemblyOrModuleSymbol(reference) is IAssemblySymbol symbol)
                 {
                     projects.Add((symbol.Name, assembly.GetModules()[0].GetModuleVersionId().ToString("N"), reference));
+                    referenced[symbol.Name] = symbol.Modules.SelectMany(m => m.ReferencedAssemblies).Select(a => a.Name).Distinct().ToImmutableArray();
                 }
             }
 
@@ -1628,6 +1630,7 @@ namespace Microsoft.CodeAnalysis
                 Resolve = id => ResolveAtliShape(compilation, id),
                 ReferenceNames = (reference, names) => AddAtliReferenceNames(compilation, reference, names),
                 ProjectReferences = projects.ToImmutable(),
+                ReferencedAssemblies = name => referenced.TryGetValue(name, out var names) ? names : ImmutableArray<string>.Empty,
                 AssemblyName = compilation.AssemblyName ?? "",
             };
         }

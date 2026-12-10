@@ -59,6 +59,9 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         /// <summary>Every name a referenced assembly declares, each with the shape of the declaration.</summary>
         public Action<MetadataReference, List<(string Name, string Text)>> ReferenceNames = static (_, _) => { };
 
+        /// <summary>The names of the assemblies a project reference itself references.</summary>
+        public Func<string, ImmutableArray<string>> ReferencedAssemblies = static _ => ImmutableArray<string>.Empty;
+
         /// <summary>The references built from this repository's own projects: assembly name, version id, reference.</summary>
         public ImmutableArray<(string Name, string Mvid, MetadataReference Reference)> ProjectReferences = ImmutableArray<(string, string, MetadataReference)>.Empty;
     }
@@ -483,6 +486,9 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             var changed = new HashSet<string>(StringComparer.Ordinal);
             var empty = new Dictionary<string, ulong>(StringComparer.Ordinal);
             var current = new HashSet<string>(StringComparer.Ordinal);
+
+            // The assemblies in which a definition's shape can differ from the baseline's.
+            var affected = new HashSet<string>(StringComparer.Ordinal);
             foreach (var (referenceName, mvid, reference) in host.ProjectReferences)
             {
                 current.Add(referenceName);
@@ -492,6 +498,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 }
 
                 result.ChangedReferences++;
+                affected.Add(referenceName);
                 AddDifferences(known?.Names ?? empty, referenceNames.Get(mvid, reference, host), changed);
             }
 
@@ -500,20 +507,45 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 if (!current.Contains(pair.Key))
                 {
                     result.ChangedReferences++;
+                    affected.Add(pair.Key);
                     AddDifferences(pair.Value.Names, empty, changed);
                 }
             }
 
+            var fromReferences = changed.Count;
             AddDifferences(old.Names, names, changed);
+            var ownChanged = changed.Count != fromReferences;
             result.ChangedNames = changed.Count;
 
             // A definition a tree bound to can change shape without any name the tree mentions changing:
             // a type it reaches only through var gains an interface, say. When no declaration changed
             // anywhere, no shape can have.
+            //
+            // A definition's shape is made of its own assembly and the assemblies that one references, so it
+            // can differ only in an assembly that changed or that reaches one that did. This assembly reaches
+            // every reference; a reference never reaches this assembly. So after an edit here that touches no
+            // reference, only this assembly's definitions are looked up again.
             var changedIds = new HashSet<string>(StringComparer.Ordinal);
-            if (result.ChangedNames > 0 || result.ChangedReferences > 0)
+            if (affected.Count > 0)
             {
-                var definitions = old.Definitions.ToArray();
+                for (var again = true; again;)
+                {
+                    again = false;
+                    foreach (var (referenceName, _, _) in host.ProjectReferences)
+                    {
+                        if (!affected.Contains(referenceName) && host.ReferencedAssemblies(referenceName).Any(affected.Contains))
+                        {
+                            affected.Add(referenceName);
+                            again = true;
+                        }
+                    }
+                }
+            }
+
+            if (ownChanged || affected.Count > 0)
+            {
+                affected.Add(host.AssemblyName);
+                var definitions = old.Definitions.Where(d => affected.Contains(d.Value.Id.Substring(d.Value.Id.LastIndexOf('|') + 1))).ToArray();
                 var gone = new bool[definitions.Length];
                 Parallel.For(0, definitions.Length, i => gone[i] = resolved.GetOrAdd(definitions[i].Value.Id, id => host.Resolve(id) is { } shape ? Hash64(shape).ToString("x16") : "") != definitions[i].Value.Shape);
                 for (var i = 0; i < definitions.Length; i++)
