@@ -24,7 +24,51 @@ mkdir -p "$out/bincore"
 build=(-c Release -f net10.0 -m:4 -nodeReuse:false -p:UseSharedCompilation=false
     -p:OfficialBuildId="$OFFICIAL_BUILD_ID" -p:DotNetSignType=real -p:SourceRevisionId="$SOURCE_REVISION_ID" -v:q)
 for project in src/Compilers/CSharp/csc/AnyCpu/csc.csproj src/Compilers/Server/VBCSCompiler/AnyCpu/VBCSCompiler.csproj; do
-    dotnet publish "$project" "${build[@]}" -r linux-x64 --self-contained false -p:PublishReadyToRun=true -o "$out/bincore"
+    dotnet publish "$project" "${build[@]}" -r linux-x64 --self-contained false -p:PublishReadyToRun=false -o "$out/bincore"
+done
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# The compiler's code is compiled ahead of time for the runtime it runs on, $ATLI_RUNTIME_VERSION,
+# and for no other: the runtime throws away most code that was compiled for another version and
+# compiles it again, with the JIT, in every compiler process. PublishReadyToRun compiles for the
+# project's target framework (net10.0), so the publish above leaves IL and this step compiles it,
+# with the compiler and the runtime pack of that one version.
+mkdir "$work/packs"
+cat >"$work/packs/packs.csproj" <<PROJECT
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net${ATLI_RUNTIME_VERSION%.*}</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageDownload Include="Microsoft.NETCore.App.Crossgen2.linux-x64" Version="[$ATLI_RUNTIME_VERSION]" />
+    <PackageDownload Include="Microsoft.NETCore.App.Runtime.linux-x64" Version="[$ATLI_RUNTIME_VERSION]" />
+  </ItemGroup>
+</Project>
+PROJECT
+for empty in Directory.Build.props Directory.Build.targets Directory.Packages.props; do
+    echo '<Project />' >"$work/packs/$empty"
+done
+echo '{ "sdk": { "version": "'"$ATLI_SDK_VERSION"'", "rollForward": "disable" } }' >"$work/packs/global.json"
+(cd "$work/packs" && dotnet restore packs.csproj --packages "$work/packs/packages" -v:q)
+crossgen="$work/packs/packages/microsoft.netcore.app.crossgen2.linux-x64/$ATLI_RUNTIME_VERSION/tools/crossgen2"
+runtime_pack="$work/packs/packages/microsoft.netcore.app.runtime.linux-x64/$ATLI_RUNTIME_VERSION/runtimes/linux-x64/lib/net${ATLI_RUNTIME_VERSION%.*}"
+chmod +x "$crossgen"
+mkdir "$work/il"
+for assembly in "$out"/bincore/*.dll; do
+    case "$(basename "$assembly")" in
+        Microsoft.DiaSymReader.Native.*) continue ;; # native code already
+    esac
+    mv "$assembly" "$work/il/"
+done
+for assembly in "$work"/il/*.dll; do
+    "$crossgen" "$assembly" -o "$out/bincore/$(basename "$assembly")" -r "$runtime_pack/*.dll" -r "$work/il/*.dll" \
+        --targetos:linux --targetarch:x64 -O >"$work/crossgen.log" 2>&1 || {
+        cat "$work/crossgen.log" >&2
+        echo "could not compile $(basename "$assembly") ahead of time" >&2
+        exit 1
+    }
 done
 dotnet publish src/Compilers/Core/MSBuildTask/MSBuild/Microsoft.Build.Tasks.CodeAnalysis.csproj "${build[@]}" -o "$stage"
 
@@ -39,13 +83,17 @@ done
 rm -rf "$stage"
 
 # The SDK's compiler and server ask for the SDK's own runtime; so do these. The runtime is part
-# of what a compile produces.
+# of what a compile produces. Tiered PGO is off: it instruments code to optimize it again later, and
+# a compiler process ends before that pays. It changes how fast the compiler runs and nothing it
+# writes.
 for tool in csc VBCSCompiler; do
     config="$out/bincore/$tool.runtimeconfig.json"
     sed -i -e 's/"version": *"[0-9.]*"/"version": "'"$ATLI_RUNTIME_VERSION"'"/' \
-        -e 's/"rollForward": *"[A-Za-z]*"/"rollForward": "Major"/' "$config"
+        -e 's/"rollForward": *"[A-Za-z]*"/"rollForward": "Major"/' \
+        -e 's/"configProperties": *{/"configProperties": {\n      "System.Runtime.TieredPGO": false,/' "$config"
     grep -q "\"version\": \"$ATLI_RUNTIME_VERSION\"" "$config"
     grep -q '"rollForward": "Major"' "$config"
+    grep -q '"System.Runtime.TieredPGO": false' "$config"
 done
 find "$out" \( -name '*.pdb' -o -name '*.xml' \) -delete
 
@@ -56,8 +104,6 @@ if [[ "$version" != "$ATLI_COMPILER_VERSION" ]]; then
 fi
 
 # A compile that must succeed, and one the compiler must refuse.
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
 framework="$(dirname "$(dotnet --list-runtimes | awk '$1 == "Microsoft.NETCore.App" { path = $3; version = $2 } END { gsub(/[][]/, "", path); print path "/" version "/x" }')")"
 echo 'System.Console.WriteLine("ok");' >"$work/ok.cs"
 echo 'class C { int M() => "not an int"; }' >"$work/bad.cs"
@@ -65,6 +111,36 @@ references=(-r:"$framework/System.Private.CoreLib.dll" -r:"$framework/System.Run
 "$out/bincore/csc" -nologo "${references[@]}" -out:"$work/ok.dll" "$work/ok.cs"
 if "$out/bincore/csc" -nologo "${references[@]}" -t:library -out:"$work/bad.dll" "$work/bad.cs" >/dev/null; then
     echo "the built compiler accepted code it must refuse" >&2
+    exit 1
+fi
+
+# The built compiler must start as the SDK's does. A startup hook counts the methods the JIT
+# compiles in one small compile, for the SDK's compiler and for this one: ahead-of-time code the
+# runtime rejects shows up as several times the SDK's count (revisions 1 to 4: 8 700 against 2 200).
+cat >"$work/hook.cs" <<'SOURCE'
+internal class StartupHook
+{
+    public static void Initialize()
+    {
+        var output = System.Environment.GetEnvironmentVariable("ATLI_JIT_COUNT");
+        if (!string.IsNullOrEmpty(output))
+        {
+            System.AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+                System.IO.File.WriteAllText(output, System.Runtime.JitInfo.GetCompiledMethodCount().ToString());
+        }
+    }
+}
+SOURCE
+"$out/bincore/csc" -nologo "${references[@]}" -t:library -out:"$work/hook.dll" "$work/hook.cs"
+sdk_compiler="$(dotnet --list-sdks | awk -v version="$ATLI_SDK_VERSION" '$1 == version { gsub(/[][]/, "", $2); print $2 "/" version "/Roslyn/bincore/csc.dll" }')"
+[[ -f "$sdk_compiler" ]] || { echo "the SDK's compiler is not at '$sdk_compiler'" >&2; exit 1; }
+DOTNET_STARTUP_HOOKS="$work/hook.dll" ATLI_JIT_COUNT="$work/jit-sdk" dotnet exec "$sdk_compiler" -nologo "${references[@]}" -out:"$work/ok-sdk.dll" "$work/ok.cs"
+DOTNET_STARTUP_HOOKS="$work/hook.dll" ATLI_JIT_COUNT="$work/jit-built" "$out/bincore/csc" -nologo "${references[@]}" -out:"$work/ok-built.dll" "$work/ok.cs"
+jit_sdk="$(cat "$work/jit-sdk")"
+jit_built="$(cat "$work/jit-built")"
+echo "methods the JIT compiled in one small compile: $jit_built (the SDK's compiler: $jit_sdk)"
+if ((jit_built * 10 > jit_sdk * 11)); then
+    echo "the built compiler compiles more of itself at startup than the SDK's: its ahead-of-time code does not fit the runtime" >&2
     exit 1
 fi
 

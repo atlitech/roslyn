@@ -59,27 +59,10 @@ Two things are part of that:
 
 ## Measuring a change
 
-`eng/atli/microbench.py` times the compiler alone on real command lines, so a change to analysis
-reuse is measured in minutes. It needs an Atli checkout that has been built on a fixed-path host
-(`MB_WORKTREE`), a toolset to measure (`MB_TOOLSET`, for example the one `build-compiler.sh dev`
-writes) and a scratch directory to work in (`MB_HOME`, default the current directory).
-
-```sh
-# Keep the exact command line of one project, with and without style rules.
-eng/atli/microbench.py capture tests-off   platform/x/tests/X.UnitTests/X.UnitTests.csproj
-eng/atli/microbench.py capture tests-style platform/x/tests/X.UnitTests/X.UnitTests.csproj -p:EnforceCodeStyleInBuild=true
-
-# Nine interleaved rounds of each variant, on four cores, in the build sandbox.
-MB_OPTIONS_T2='tier=2' eng/atli/microbench.py run 9 off=tests-off style=tests-style t2=tests-style:reuse
-```
-
-Each variant's best CPU time is its estimate, because other work on the host only ever adds time,
-and the last column compares it with the first variant's. `:reuse` gives the variant the record
-its own first, unmeasured run wrote as its only baseline; `:reuse:<label>` gives it another
-variant's record, which with `MB_SWAP_<LABEL>='old=>new'` (a replacement in the command line, such
-as one source file or one reference) measures a compile after a change. Variants of one command
-line share an output directory, as a real build's compiles do: a generated file's path is part of
-its identity.
+A change is measured before it is released, on Atli's own compiles: the workload is Atli's code,
+which is private, so the harness and the workflow that runs it live in the Atli repository
+(`.NET · Measure Atli compiler`, described in its `docs/architecture/atli-compiler.md`). It builds a
+branch or tag of this fork with `build-compiler.sh dev` and times it against the pinned release.
 
 ## Building a release
 
@@ -100,9 +83,28 @@ SDK's own, for example in `Directory.Build.targets`:
 The task finds the compiler beside itself, so the compiler server keeps working. Setting
 `CscToolPath` instead would run the compiler but turn the server off.
 
+Two things in the build are about how fast the compiler starts, and neither changes what it
+writes:
+
+- **Its code is compiled ahead of time for the runtime it runs on.** The projects target net10.0
+  and the tools run on the SDK's runtime (`ATLI_RUNTIME_VERSION`). Ahead-of-time code compiled for
+  another runtime version is mostly rejected at startup and compiled again by the JIT in every
+  compiler process, so the script publishes IL and compiles it itself, with the `crossgen2` and the
+  runtime pack of exactly that version. Revisions 1 to 4 compiled for .NET 10: they JIT-compiled
+  about 48 000 methods in one compile of a 280-file project where the SDK's compiler compiles
+  23 000, and used about 40% more CPU.
+- **Tiered PGO is off** in both `runtimeconfig.json` files. It instruments code so the runtime can
+  optimize it again later, and a compiler process ends before that pays.
+
+The script checks the first: a startup hook counts the methods the JIT compiles in one small
+compile, for the SDK's compiler and for the built one, and the build fails when the built one
+compiles more than a tenth more.
+
 ## Moving to a new SDK
 
 `csc -version` of the new SDK prints the compiler version and, in parentheses, the dotnet/dotnet
 commit the SDK was built from. That commit's `src/source-manifest.json` names the Roslyn commit.
 Create `atli/sdk-<version>` there, replay the Atli commits, update `sdk.env` from the version
-string and the SDK's `Roslyn/bincore/csc.runtimeconfig.json`, and rebuild.
+string and the SDK's `Roslyn/bincore/csc.runtimeconfig.json`, and rebuild. `ATLI_RUNTIME_VERSION` is
+also the version the compiler's code is compiled ahead of time for, so a release for a new SDK
+is always a new build, never a repack.
