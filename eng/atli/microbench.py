@@ -8,7 +8,8 @@
       Runs each variant <rounds> times, interleaved, in the fixed-path sandbox on four cores,
       with outputs redirected to scratch. ':reuse' turns analysis reuse on with the record a
       first unmeasured run of that variant wrote as its only baseline (or the record of another
-      variant when a baseline label is given). Prints median and best wall and CPU seconds, and each variant's best CPU against the first variant's.
+      variant when a baseline label is given). Prints median and best wall and CPU seconds, each variant's best CPU against the first variant's, and the
+      same ratio taken round by round.
 
 Environment: MB_WORKTREE (the Atli checkout), MB_TOOLSET (compiler toolset directory),
 MB_ROOT (the path the command lines name; default ATLI_BUILD_ROOT, and no sandbox when it is
@@ -146,6 +147,13 @@ def run(rounds, specs):
         ratio = min(v['cpu']) / min(base['cpu']) - 1
         print(f'{v["label"]:34} {statistics.median(v["wall"]):9.2f} {min(v["wall"]):9.2f} {statistics.median(v["cpu"]):9.2f} {min(v["cpu"]):9.2f} {ratio:+12.1%} {reused:>12}')
     print('cpu spread (max/min) per variant: ' + ', '.join(f'{v["label"]} {max(v["cpu"]) / min(v["cpu"]):.2f}' for v in variants))
+    # Each round compiles every variant once, so a round's ratio to the first variant cancels what the
+    # machine was doing during that round. The median of those ratios is the estimate on a noisy runner.
+    paired = {v['label']: sorted(c / b - 1 for c, b in zip(v['cpu'], base['cpu'])) for v in variants[1:]}
+    print('cpu vs 1st, per round (median [low, high]): ' + ', '.join(
+        f'{label} {statistics.median(r):+.1%} [{r[0]:+.1%}, {r[-1]:+.1%}]' for label, r in paired.items()))
+    for v in variants:
+        print('cpu rounds\t' + v['label'] + '\t' + '\t'.join(f'{c:.2f}' for c in v['cpu']))
 
 
 if __name__ == '__main__':
