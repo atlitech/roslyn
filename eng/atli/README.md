@@ -25,6 +25,11 @@ Two things are part of that:
   text, a name it mentions, or the shape of a declaration it bound to changes, in its own project or
   in a referenced one.
 
+  A tree can be reused only when the earlier compile printed nothing for it: no warning and no
+  error. Messages and suppressed diagnostics do not count, because a build does not print them, so
+  reusing the tree loses nothing a build shows. A compile that writes an error log (`/errorlog`)
+  does list them, so there a tree with any diagnostic is analyzed every time.
+
   It is on for a compilation when the directory `<output file>.atli-reuse` exists beside the output
   (`obj/.../App.dll.atli-reuse` for `obj/.../App.dll`). Nothing comes from the environment or the
   command line, so the compiler and the compiler server behave the same, and the same command line
@@ -51,6 +56,30 @@ Two things are part of that:
   other diagnostics than the baseline that allowed its reuse. It costs little more than a compile
   without reuse. `verify=semantics` also hashes everything each tree binds to and compares that with
   the baseline's, which measures how exact the reuse rule is and about doubles the compile.
+
+## Measuring a change
+
+`eng/atli/microbench.py` times the compiler alone on real command lines, so a change to analysis
+reuse is measured in minutes. It needs an Atli checkout that has been built on a fixed-path host
+(`MB_WORKTREE`), a toolset to measure (`MB_TOOLSET`, for example the one `build-compiler.sh dev`
+writes) and a scratch directory to work in (`MB_HOME`, default the current directory).
+
+```sh
+# Keep the exact command line of one project, with and without style rules.
+eng/atli/microbench.py capture tests-off   platform/x/tests/X.UnitTests/X.UnitTests.csproj
+eng/atli/microbench.py capture tests-style platform/x/tests/X.UnitTests/X.UnitTests.csproj -p:EnforceCodeStyleInBuild=true
+
+# Nine interleaved rounds of each variant, on four cores, in the build sandbox.
+MB_OPTIONS_T2='tier=2' eng/atli/microbench.py run 9 off=tests-off style=tests-style t2=tests-style:reuse
+```
+
+Each variant's best CPU time is its estimate, because other work on the host only ever adds time,
+and the last column compares it with the first variant's. `:reuse` gives the variant the record
+its own first, unmeasured run wrote as its only baseline; `:reuse:<label>` gives it another
+variant's record, which with `MB_SWAP_<LABEL>='old=>new'` (a replacement in the command line, such
+as one source file or one reference) measures a compile after a change. Variants of one command
+line share an output directory, as a real build's compiles do: a generated file's path is part of
+its identity.
 
 ## Building a release
 

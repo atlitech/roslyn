@@ -1544,7 +1544,7 @@ namespace Microsoft.CodeAnalysis
             if (_atliReuse is { } atliReuse && analyzerDriver is not null)
             {
                 var (reusableIds, analyzerIds) = analyzerDriver.AtliGetDiagnosticIds(atliReuse.Tier, cancellationToken);
-                atliReuse.Save(diagnostics.AsEnumerable(), reusableIds, analyzerIds, CreateAtliReuseHost(compilation));
+                atliReuse.Save(diagnostics.AsEnumerable(), reusableIds, analyzerIds, CreateAtliReuseHost(compilation), everyDiagnosticCounts: Arguments.ErrorLogPath != null);
             }
 
             (CancellationTokenSource, DiagnosticBag, AnalyzerDriver) initializeAnalyzerDriver(AnalyzerOptions analyzerOptions, ref Compilation compilation)

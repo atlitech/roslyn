@@ -129,6 +129,9 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         private readonly Dictionary<string, ulong> _names;
         private readonly HashSet<SyntaxTree> _reusable;
 
+        /// <summary>The reusable trees whose types have every part reusable: there type-following analyzers are skipped too.</summary>
+        private readonly HashSet<SyntaxTree> _reusableWholeTypes;
+
         /// <summary>Every name a tree of this compilation mentions.</summary>
         private readonly HashSet<string> _vocabulary;
 
@@ -176,7 +179,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             }
         }
 
-        private AtliAnalysisReuse(string directory, int tier, string header, string globals, ImmutableArray<SyntaxTree> trees, string[] checksums, Dictionary<string, ulong> names, HashSet<SyntaxTree> reusable,
+        private AtliAnalysisReuse(string directory, int tier, string header, string globals, ImmutableArray<SyntaxTree> trees, string[] checksums, Dictionary<string, ulong> names, HashSet<SyntaxTree> reusable, HashSet<SyntaxTree> reusableWholeTypes,
             HashSet<string> vocabulary, HashSet<string> declaredTypes, ReferenceNameSource referenceNames, bool verify, bool verifySemantics, OldTree?[] before, string? logPath)
         {
             _verify = verify;
@@ -191,6 +194,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             _checksums = checksums;
             _names = names;
             _reusable = reusable;
+            _reusableWholeTypes = reusableWholeTypes;
             _vocabulary = vocabulary;
             _declaredTypes = declaredTypes;
             _referenceNames = referenceNames;
@@ -205,6 +209,9 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         }
 
         internal bool IsReusable(SyntaxTree tree) => !_verify && _reusable.Contains(tree);
+
+        /// <summary>Whether analyzers that follow a whole type may skip the tree too (tier 2 and up).</summary>
+        internal bool IsReusableWithWholeTypes(SyntaxTree tree) => !_verify && _reusableWholeTypes.Contains(tree);
 
         /// <summary>
         /// The name a type is known by here: its simple name, after its containing type's when it is nested.
@@ -357,9 +364,12 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 }
             }
 
+            // An analyzer that follows a whole type must see all of its parts or none of them. A tree that
+            // declares part of a type whose other parts are not all reusable still skips the analyzers that
+            // look at one piece of code at a time; only the type-following ones run on it.
+            var wholeTypes = (bool[])candidate.Clone();
             if (tier >= 2)
             {
-                // An analyzer that follows a whole type must see all of its parts or none of them.
                 var parts = new Dictionary<string, List<int>>(StringComparer.Ordinal);
                 for (var i = 0; i < trees.Length; i++)
                 {
@@ -379,11 +389,11 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                     again = false;
                     foreach (var list in parts.Values)
                     {
-                        if (list.Count > 1 && list.Any(i => !candidate[i]) && list.Any(i => candidate[i]))
+                        if (list.Count > 1 && list.Any(i => !wholeTypes[i]) && list.Any(i => wholeTypes[i]))
                         {
                             foreach (var i in list)
                             {
-                                candidate[i] = false;
+                                wholeTypes[i] = false;
                             }
 
                             again = true;
@@ -393,11 +403,16 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             }
 
             var reusable = new HashSet<SyntaxTree>();
+            var reusableWholeTypes = new HashSet<SyntaxTree>();
             for (var i = 0; i < trees.Length; i++)
             {
                 if (candidate[i])
                 {
                     reusable.Add(trees[i]);
+                    if (tier >= 2 && wholeTypes[i])
+                    {
+                        reusableWholeTypes.Add(trees[i]);
+                    }
                 }
             }
 
@@ -405,14 +420,14 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             {
                 try
                 {
-                    File.AppendAllText(logPath, $"{label}\ttier={tier}{(verify ? (verifySemantics ? " verify semantics" : " verify") : "")}\ttrees={trees.Length}\treused={reusable.Count}\tchangedNames={first?.ChangedNames ?? 0}\tchangedDefinitions={first?.ChangedDefinitions ?? 0}\tchangedReferences={first?.ChangedReferences ?? 0}\tbaselines={used}\tprepareMs={watch.ElapsedMilliseconds}\tfactsMs={factsMs}\tloadMs={loadMs}\tevaluateMs={evaluateMs}\t{(first is null ? "no earlier state" : first.Reason)}\n");
+                    File.AppendAllText(logPath, $"{label}\ttier={tier}{(verify ? (verifySemantics ? " verify semantics" : " verify") : "")}\ttrees={trees.Length}\treused={reusable.Count}\twholeTypes={reusableWholeTypes.Count}\tchangedNames={first?.ChangedNames ?? 0}\tchangedDefinitions={first?.ChangedDefinitions ?? 0}\tchangedReferences={first?.ChangedReferences ?? 0}\tbaselines={used}\tprepareMs={watch.ElapsedMilliseconds}\tfactsMs={factsMs}\tloadMs={loadMs}\tevaluateMs={evaluateMs}\t{(first is null ? "no earlier state" : first.Reason)}\n");
                 }
                 catch (IOException)
                 {
                 }
             }
 
-            return new AtliAnalysisReuse(directory, tier, header, globals, trees, checksums, names, reusable, vocabulary, declaredTypes, referenceNames, verify, verifySemantics, before, logPath);
+            return new AtliAnalysisReuse(directory, tier, header, globals, trees, checksums, names, reusable, reusableWholeTypes, vocabulary, declaredTypes, referenceNames, verify, verifySemantics, before, logPath);
         }
 
         /// <summary>What one baseline says about each tree of this compilation.</summary>
@@ -797,7 +812,11 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         /// tree also keeps what analyzers reported in it, split by whether reuse would skip the analyzer,
         /// and the definitions it bound to.
         /// </summary>
-        internal void Save(IEnumerable<Diagnostic> diagnostics, ImmutableHashSet<string> reusableIds, ImmutableHashSet<string> analyzerIds, AtliReuseHost host)
+        /// <param name="everyDiagnosticCounts">
+        /// True when the compile writes an error log, which also lists what a build never prints: messages
+        /// and suppressed diagnostics. Then a tree with any diagnostic is not clean, so none is ever lost.
+        /// </param>
+        internal void Save(IEnumerable<Diagnostic> diagnostics, ImmutableHashSet<string> reusableIds, ImmutableHashSet<string> analyzerIds, AtliReuseHost host, bool everyDiagnosticCounts)
         {
             var watch = Stopwatch.StartNew();
             var semantics = new string[_trees.Length];
@@ -874,7 +893,15 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             {
                 if (diagnostic.Location.SourceTree is { } tree)
                 {
-                    dirty.Add(tree);
+                    // A tree is clean when the build printed nothing for it: no warning and no error. Reusing
+                    // it drops only the messages its skipped analyzers would report, which a build does not
+                    // print, and a suggestion-level rule that fires in half the files no longer keeps them all
+                    // from being reused.
+                    if (everyDiagnosticCounts || (!diagnostic.IsSuppressed && diagnostic.Severity >= DiagnosticSeverity.Warning))
+                    {
+                        dirty.Add(tree);
+                    }
+
                     if (analyzerIds.Contains(diagnostic.Id))
                     {
                         var map = reusableIds.Contains(diagnostic.Id) ? local : other;

@@ -1404,7 +1404,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                 foreach (var analyzer in UnsuppressedAnalyzers)
                 {
                     if (reuse.Tier >= 3 ||
-                        (!CompilationEndAnalyzers.Contains(analyzer) && (reuse.Tier >= 2 || !SymbolStartAnalyzers.Contains(analyzer))))
+                        (!CompilationEndAnalyzers.Contains(analyzer) && (!SymbolStartAnalyzers.Contains(analyzer) || reuse.IsReusableWithWholeTypes(tree))))
                     {
                         suppressedAnalyzersBuilder ??= ImmutableHashSet.CreateBuilder<DiagnosticAnalyzer>();
                         suppressedAnalyzersBuilder.Add(analyzer);
