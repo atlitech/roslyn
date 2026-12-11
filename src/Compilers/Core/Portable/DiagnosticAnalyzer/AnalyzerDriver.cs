@@ -203,6 +203,12 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         private ImmutableHashSet<DiagnosticAnalyzer>? _lazySymbolStartAnalyzers;
 
         /// <summary>
+        /// Atli fork: the analyzers that follow a whole namespace. A namespace has code in many trees, so
+        /// analysis reuse skips such an analyzer only where it skips every analyzer (tier 3).
+        /// </summary>
+        private ImmutableHashSet<DiagnosticAnalyzer>? _lazyAtliNamespaceStartAnalyzers;
+
+        /// <summary>
         /// Set of analyzers that have registered symbol start analyzer actions.
         /// </summary>
         private ImmutableHashSet<DiagnosticAnalyzer> SymbolStartAnalyzers
@@ -415,6 +421,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
                     _lazyAnalyzerGateMap = await CreateAnalyzerGateMapAsync(UnsuppressedAnalyzers, AnalyzerManager, analyzerExecutor, analysisScope, _severityFilter, cancellationToken).ConfigureAwait(false);
                     _lazyNonConfigurableAndCustomConfigurableAnalyzers = ComputeNonConfigurableAndCustomConfigurableAnalyzers(UnsuppressedAnalyzers, cancellationToken);
                     _lazySymbolStartAnalyzers = ComputeSymbolStartAnalyzers(UnsuppressedAnalyzers);
+                    _lazyAtliNamespaceStartAnalyzers = this.AnalyzerActions.SymbolStartActions.Where(a => a.Kind == SymbolKind.Namespace).Select(a => a.Analyzer).ToImmutableHashSet();
                     _lazyGeneratedCodeAnalysisFlagsMap = await CreateGeneratedCodeAnalysisFlagsMapAsync(UnsuppressedAnalyzers, AnalyzerManager, analyzerExecutor, analysisScope, _severityFilter, cancellationToken).ConfigureAwait(false);
                     _lazyTreatAllCodeAsNonGeneratedCode = ComputeShouldTreatAllCodeAsNonGeneratedCode(UnsuppressedAnalyzers, GeneratedCodeAnalysisFlagsMap);
                     _lazyDoNotAnalyzeGeneratedCode = ComputeShouldSkipAnalysisOnGeneratedCode(UnsuppressedAnalyzers, GeneratedCodeAnalysisFlagsMap, TreatAllCodeAsNonGeneratedCode);
@@ -829,13 +836,14 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             SeverityFilter severityFilter,
             bool trackSuppressedDiagnosticIds,
             out Compilation newCompilation,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action<Compilation>? atliBeforeEvents = null)
         {
             Action<Exception, DiagnosticAnalyzer, Diagnostic> onAnalyzerException =
                 (ex, analyzer, diagnostic) => addExceptionDiagnostic?.Invoke(diagnostic);
 
             Func<Exception, bool>? nullFilter = null;
-            return CreateAndAttachToCompilation(compilation, analyzers, options, analyzerManager, onAnalyzerException, nullFilter, reportAnalyzer, severityFilter, trackSuppressedDiagnosticIds, out newCompilation, cancellationToken: cancellationToken);
+            return CreateAndAttachToCompilation(compilation, analyzers, options, analyzerManager, onAnalyzerException, nullFilter, reportAnalyzer, severityFilter, trackSuppressedDiagnosticIds, out newCompilation, cancellationToken: cancellationToken, atliBeforeEvents: atliBeforeEvents);
         }
 
         // internal for testing purposes
@@ -850,7 +858,8 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             SeverityFilter severityFilter,
             bool trackSuppressedDiagnosticIds,
             out Compilation newCompilation,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action<Compilation>? atliBeforeEvents = null)
         {
             AnalyzerDriver analyzerDriver = compilation.CreateAnalyzerDriver(analyzers, analyzerManager, severityFilter);
             newCompilation = compilation
@@ -861,6 +870,10 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             var analysisOptions = new CompilationWithAnalyzersOptions(options, onAnalyzerException, analyzerExceptionFilter: analyzerExceptionFilter, concurrentAnalysis: true, logAnalyzerExecutionTime: reportAnalyzer, reportSuppressedDiagnostics: false);
             var analysisScope = AnalysisScope.CreateForBatchCompile(newCompilation, options.GetAdditionalFiles(), analyzers);
             analyzerDriver.Initialize(newCompilation, analysisOptions, new CompilationData(newCompilation), analysisScope, categorizeDiagnostics, trackSuppressedDiagnosticIds, cancellationToken);
+
+            // Atli fork: the analyzers are initializing on another thread, and nothing has asked yet which of
+            // them a tree skips. Analysis reuse decides that here, before the driver runs its first action.
+            atliBeforeEvents?.Invoke(newCompilation);
 
             analyzerDriver.AttachQueueAndStartProcessingEvents(newCompilation.EventQueue!, analysisScope, usingPrePopulatedEventQueue: false, cancellationToken);
             return analyzerDriver;
@@ -1381,7 +1394,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             var kept = ImmutableHashSet.CreateBuilder<string>();
             foreach (var analyzer in UnsuppressedAnalyzers)
             {
-                var skippable = tier >= 3 || (!CompilationEndAnalyzers.Contains(analyzer) && (tier >= 2 || !SymbolStartAnalyzers.Contains(analyzer)));
+                var skippable = tier >= 3 || (!CompilationEndAnalyzers.Contains(analyzer) && !_lazyAtliNamespaceStartAnalyzers!.Contains(analyzer) && (tier >= 2 || !SymbolStartAnalyzers.Contains(analyzer)));
                 foreach (var descriptor in AnalyzerManager.GetSupportedDiagnosticDescriptors(analyzer, AnalyzerExecutor, cancellationToken))
                 {
                     (skippable ? reusable : kept).Add(descriptor.Id);
@@ -1396,19 +1409,26 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         private ImmutableHashSet<DiagnosticAnalyzer> ComputeSuppressedAnalyzersForTree(SyntaxTree tree, SyntaxTreeOptionsProvider? options, CancellationToken cancellationToken)
         {
             // Atli fork: a tree whose analysis cannot have changed since an earlier clean compile runs no
-            // analyzer that looks at one piece of code at a time. An analyzer that follows a whole symbol or
-            // the whole compilation keeps every callback unless the reuse tier says otherwise.
+            // analyzer that looks at one piece of code at a time. An analyzer that follows a whole type keeps
+            // every callback unless all the files of the tree's types are reused and the tier allows it; one
+            // that follows a whole namespace or the whole compilation keeps them below tier 3.
             ImmutableHashSet<DiagnosticAnalyzer>.Builder? suppressedAnalyzersBuilder = null;
             if (AtliAnalysisReuse.For(tree) is { } reuse && reuse.IsReusable(tree))
             {
                 foreach (var analyzer in UnsuppressedAnalyzers)
                 {
                     if (reuse.Tier >= 3 ||
-                        (!CompilationEndAnalyzers.Contains(analyzer) && (!SymbolStartAnalyzers.Contains(analyzer) || reuse.IsReusableWithWholeTypes(tree))))
+                        (!CompilationEndAnalyzers.Contains(analyzer) && !_lazyAtliNamespaceStartAnalyzers!.Contains(analyzer) &&
+                         (!SymbolStartAnalyzers.Contains(analyzer) || reuse.IsReusableWithWholeTypes(tree))))
                     {
                         suppressedAnalyzersBuilder ??= ImmutableHashSet.CreateBuilder<DiagnosticAnalyzer>();
                         suppressedAnalyzersBuilder.Add(analyzer);
                     }
+                }
+
+                if (suppressedAnalyzersBuilder != null)
+                {
+                    reuse.NoteSkipped(tree);
                 }
             }
 

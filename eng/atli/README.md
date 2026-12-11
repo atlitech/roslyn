@@ -30,6 +30,15 @@ Two things are part of that:
   reusing the tree loses nothing a build shows. A compile that writes an error log (`/errorlog`)
   does list them, so there a tree with any diagnostic is analyzed every time.
 
+  The compile decides what to reuse before its analyzers run anything, and the binder's record of
+  what each tree binds to starts before anything binds. The analyzer driver asks once for each tree
+  which analyzers it skips and keeps the answer, so a driver that started earlier would run every
+  analyzer on the trees it reached first: reuse lost there without a sign, and, when such a tree is
+  one file of a type whose other file is skipped, a type-following analyzer that sees half of the
+  type (revisions 4 and 5 at tier 2 reported members as unused that the other file uses). The `log`
+  file says what happened: each compile's `reused=` is the trees it decided to reuse, and
+  `skipped=` on its `SAVED` line is the trees the driver did skip.
+
   It is on for a compilation when the directory `<output file>.atli-reuse` exists beside the output
   (`obj/.../App.dll.atli-reuse` for `obj/.../App.dll`). Nothing comes from the environment or the
   command line, so the compiler and the compiler server behave the same, and the same command line

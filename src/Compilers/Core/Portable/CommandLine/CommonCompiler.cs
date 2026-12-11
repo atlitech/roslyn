@@ -1231,10 +1231,19 @@ namespace Microsoft.CodeAnalysis
 
                 if (!analyzers.IsEmpty)
                 {
-                    (analyzerCts, analyzerExceptionDiagnostics, analyzerDriver) = initializeAnalyzerDriver(analyzerOptions, ref compilation);
+                    // Atli fork: attaching the analyzers makes a new compilation, the one that binds from here on.
+                    // Its trees are these trees, and the notes on what they bind to start before it exists.
+                    var atliTrees = GetAtliReuseDirectory() is null ? default : compilation.SyntaxTrees.ToImmutableArray();
+                    if (!atliTrees.IsDefault)
+                    {
+                        AtliAnalysisReuse.Begin(atliTrees);
+                    }
 
-                    // Atli fork: attaching the analyzers made a new compilation, the one that binds from here on.
-                    _atliReuse = CreateAtliAnalysisReuse(compilation);
+                    (analyzerCts, analyzerExceptionDiagnostics, analyzerDriver) = initializeAnalyzerDriver(analyzerOptions, ref compilation);
+                    if (_atliReuse is null && !atliTrees.IsDefault)
+                    {
+                        AtliAnalysisReuse.Abandon(atliTrees);
+                    }
                 }
             }
 
@@ -1569,7 +1578,10 @@ namespace Microsoft.CodeAnalysis
                     severityFilter,
                     trackSuppressedDiagnosticIds: errorLogger != null,
                     out compilation,
-                    analyzerCts.Token);
+                    analyzerCts.Token,
+                    // Atli fork: the driver exists and has run nothing yet. What analysis reuse decides here
+                    // is what every one of the driver's actions sees.
+                    atliBeforeEvents: attached => _atliReuse = CreateAtliAnalysisReuse(attached));
 
                 return (analyzerCts, analyzerExceptionDiagnostics, analyzerDriver);
             }
@@ -1654,7 +1666,7 @@ namespace Microsoft.CodeAnalysis
         /// command line, so the compiler server decides for each compilation as the compiler does, and the
         /// same command line compiles with or without reuse.
         /// </summary>
-        private AtliAnalysisReuse? CreateAtliAnalysisReuse(Compilation compilation)
+        private string? GetAtliReuseDirectory()
         {
             if (Arguments.SkipAnalyzers || Arguments.OutputFileName is null || string.IsNullOrEmpty(Arguments.OutputDirectory))
             {
@@ -1662,7 +1674,12 @@ namespace Microsoft.CodeAnalysis
             }
 
             var directory = Path.Combine(Arguments.OutputDirectory, Arguments.OutputFileName + ".atli-reuse");
-            if (!Directory.Exists(directory))
+            return Directory.Exists(directory) ? directory : null;
+        }
+
+        private AtliAnalysisReuse? CreateAtliAnalysisReuse(Compilation compilation)
+        {
+            if (GetAtliReuseDirectory() is not { } directory)
             {
                 return null;
             }

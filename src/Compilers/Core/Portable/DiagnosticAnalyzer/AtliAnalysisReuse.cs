@@ -90,16 +90,14 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         /// <summary>The most baselines one compile compares itself with.</summary>
         private const int MaxBaselines = 4;
 
-        /// <summary>What a compilation keeps for one of its trees: whose tree it is, and what the binder saw it bind to.</summary>
+        /// <summary>
+        /// What a compilation keeps for one of its trees: what the binder saw it bind to, from the first
+        /// binding on, and whose tree it is, once the compilation has decided what to reuse.
+        /// </summary>
         private sealed class TreeState
         {
-            public readonly AtliAnalysisReuse Owner;
+            public volatile AtliAnalysisReuse? Owner;
             public readonly ConcurrentDictionary<object, byte> Bound = new ConcurrentDictionary<object, byte>();
-
-            public TreeState(AtliAnalysisReuse owner)
-            {
-                Owner = owner;
-            }
         }
 
         /// <summary>
@@ -113,7 +111,38 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         /// <summary>True once a compilation in this process uses analysis reuse: the binder then notes what trees bind to.</summary>
         internal static bool Recording => s_recording;
 
-        /// <summary>The state of the compilation the tree belongs to, when that compilation uses analysis reuse.</summary>
+        /// <summary>
+        /// Starts the notes on what each tree binds to. A compilation calls it before anything binds: before
+        /// its analyzers start, which bind on their own threads, and before <see cref="Create"/>, which
+        /// binds the definitions it looks up again. A binding made earlier would be missing from the record.
+        /// </summary>
+        internal static void Begin(ImmutableArray<SyntaxTree> trees)
+        {
+            foreach (var tree in trees)
+            {
+                s_trees.Remove(tree);
+                s_trees.Add(tree, new TreeState());
+            }
+
+            s_recording = true;
+        }
+
+        /// <summary>Drops the notes of a compilation that takes no part in analysis reuse after all.</summary>
+        internal static void Abandon(ImmutableArray<SyntaxTree> trees)
+        {
+            foreach (var tree in trees)
+            {
+                s_trees.Remove(tree);
+            }
+        }
+
+        /// <summary>
+        /// The state of the compilation the tree belongs to, when that compilation uses analysis reuse. The
+        /// analyzer driver asks once for each tree and keeps the answer, so it must not ask before the
+        /// compilation has decided what to reuse: a tree it asked about earlier would run every analyzer,
+        /// while the other files of the same type skip theirs, and an analyzer that follows a whole type
+        /// would then see half of it. The driver therefore runs nothing before <see cref="Create"/> returns.
+        /// </summary>
         internal static AtliAnalysisReuse? For(SyntaxTree tree)
             => s_recording && s_trees.TryGetValue(tree, out var state) ? state.Owner : null;
 
@@ -121,7 +150,11 @@ namespace Microsoft.CodeAnalysis.Diagnostics
         internal static bool Record(SyntaxTree tree, object definition)
             => s_trees.TryGetValue(tree, out var state) && state.Bound.TryAdd(definition, 0);
 
-        /// <summary>1: analyzers with no symbol-start or compilation-end action. 2: also symbol-start. 3: every analyzer.</summary>
+        /// <summary>
+        /// Which analyzers a reused tree skips. 1: those with no symbol-start or compilation-end action.
+        /// 2: also those that follow a whole type, where every file of the tree's types is reused.
+        /// 3: every analyzer, also those that follow a whole namespace or the whole compilation.
+        /// </summary>
         internal readonly int Tier;
 
         private readonly string _directory;
@@ -134,6 +167,9 @@ namespace Microsoft.CodeAnalysis.Diagnostics
 
         /// <summary>The reusable trees whose types have every part reusable: there type-following analyzers are skipped too.</summary>
         private readonly HashSet<SyntaxTree> _reusableWholeTypes;
+
+        /// <summary>The trees on which the analyzer driver did skip analyzers.</summary>
+        private readonly ConcurrentDictionary<SyntaxTree, byte> _skipped = new ConcurrentDictionary<SyntaxTree, byte>();
 
         /// <summary>Every name a tree of this compilation mentions.</summary>
         private readonly HashSet<string> _vocabulary;
@@ -204,14 +240,16 @@ namespace Microsoft.CodeAnalysis.Diagnostics
 
             foreach (var tree in trees)
             {
-                s_trees.Remove(tree);
-                s_trees.Add(tree, new TreeState(this));
+                s_trees.GetValue(tree, static _ => new TreeState()).Owner = this;
             }
 
             s_recording = true;
         }
 
         internal bool IsReusable(SyntaxTree tree) => !_verify && _reusable.Contains(tree);
+
+        /// <summary>The analyzer driver skipped analyzers on the tree. The log line of the save counts these trees.</summary>
+        internal void NoteSkipped(SyntaxTree tree) => _skipped.TryAdd(tree, 0);
 
         /// <summary>Whether analyzers that follow a whole type may skip the tree too (tier 2 and up).</summary>
         internal bool IsReusableWithWholeTypes(SyntaxTree tree) => !_verify && _reusableWholeTypes.Contains(tree);
@@ -1053,7 +1091,7 @@ namespace Microsoft.CodeAnalysis.Diagnostics
             {
                 if (_logPath != null)
                 {
-                    File.AppendAllText(_logPath, $"SAVED\t{Path.GetFileName(_directory)}\tsaveMs={watch.ElapsedMilliseconds}\tdescribeMs={describeMs}\tbuildMs={buildMs - describeMs}\tdefinitions={described.Count}\tchars={text.Length}\n");
+                    File.AppendAllText(_logPath, $"SAVED\t{Path.GetFileName(_directory)}\tsaveMs={watch.ElapsedMilliseconds}\tdescribeMs={describeMs}\tbuildMs={buildMs - describeMs}\tdefinitions={described.Count}\tchars={text.Length}\tskipped={_skipped.Count}\n");
                 }
             }
             catch (IOException)

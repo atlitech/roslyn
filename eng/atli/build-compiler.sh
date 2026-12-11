@@ -243,7 +243,75 @@ grep -q $'^MISMATCH\t.*\tskipped-analyzers\t.*Warn\.cs\t' "$work/verify.log" || 
     exit 1
 }
 
-# The smoke build's server would otherwise outlive this script by its idle timeout.
+# Reuse must be decided before the analyzers run. The analyzer driver asks once for each file which
+# analyzers the file skips and keeps the answer; asked before the compile has decided what to reuse,
+# it runs every analyzer on the file. A file asked early and a file asked late can be two files of
+# one class, and the rule that finds unused private members then sees half of the class and reports
+# a member the other file uses (atlitech/atli#18631). The compile below makes the decision slow, as
+# a referenced project that changed makes it: the reference declares 20 000 types, and deciding reads
+# all of them. In the warm compiler server the analyzers are ready long before that, so a driver
+# that could start early would skip nothing. All four files must be skipped, and Holder.Limit, which
+# A.cs declares and only B.cs reads, must not be reported.
+order="$work/order"
+mkdir -p "$order/artifacts/lib" "$order/obj/app.dll.atli-reuse"
+style="$(dirname "$(dirname "$(dirname "$sdk_compiler")")")/Sdks/Microsoft.NET.Sdk/codestyle/cs"
+for ((i = 0; i < 20000; i++)); do
+    echo "public static class L$i { public const int C = $i; public static int M(int value) => value + C; }"
+done >"$order/Lib.cs"
+cat >"$order/A.cs" <<'SOURCE'
+internal static partial class Holder
+{
+    private const int Limit = 3;
+    internal static int FromLib() => L0.M(L1.C);
+}
+SOURCE
+cat >"$order/B.cs" <<'SOURCE'
+internal static partial class Holder
+{
+    internal static int Read() => Limit;
+}
+SOURCE
+{
+    echo 'internal static class Use { internal static int All() { var sum = Holder.Read() + Holder.FromLib();'
+    for ((i = 0; i < 500; i++)); do echo "sum += T$i.F(new T$i());"; done
+    echo 'return sum; } }'
+} >"$order/Use.cs"
+for ((i = 0; i < 500; i++)); do
+    echo "internal sealed class T$i { internal static int F(T$i value) => value.GetHashCode(); }"
+done >"$order/Types.cs"
+printf 'is_global = true\ndotnet_diagnostic.IDE0051.severity = warning\ndotnet_diagnostic.IDE0052.severity = warning\n' >"$order/order.globalconfig"
+printf 'log=%s\ntier=2\n' "$order/reuse.log" >"$order/obj/app.dll.atli-reuse/options"
+order_compile() {
+    # The reference is under a directory named artifacts, which is what makes it a project's output.
+    echo "public static class Added$1 { }" >"$order/Added.cs"
+    "$out/bincore/csc" -nologo -shared:"atli-order-$$" -deterministic "${references[@]}" -t:library \
+        -out:"$order/artifacts/lib/lib.dll" "$order/Lib.cs" "$order/Added.cs"
+    : >"$order/reuse.log"
+    "$out/bincore/csc" -nologo -shared:"atli-order-$$" -deterministic "${references[@]}" -r:"$order/artifacts/lib/lib.dll" -t:library \
+        -a:"$style/Microsoft.CodeAnalysis.CodeStyle.dll" -a:"$style/Microsoft.CodeAnalysis.CSharp.CodeStyle.dll" \
+        -analyzerconfig:"$order/order.globalconfig" -out:"$order/obj/app.dll" \
+        "$order/A.cs" "$order/B.cs" "$order/Use.cs" "$order/Types.cs" >"$order/compile-$1.log" 2>&1 || {
+        cat "$order/compile-$1.log" >&2
+        echo "the compiler could not compile the project of the reuse order check ($1)" >&2
+        exit 1
+    }
+}
+order_compile first
+for round in second third; do
+    order_compile "$round"
+    if grep -Eq 'IDE005[12]' "$order/compile-$round.log"; then
+        cat "$order/compile-$round.log" >&2
+        echo "a member one file of a class declares and another uses was reported unused: analyzers ran before analysis reuse was decided" >&2
+        exit 1
+    fi
+    grep -q $'\treused=4\twholeTypes=4\t.*\tchangedReferences=1\t' "$order/reuse.log" && grep -q $'^SAVED\t.*\tskipped=4$' "$order/reuse.log" || {
+        cat "$order/reuse.log" >&2
+        echo "after a reference changed, the four unchanged files were not all skipped: analyzers ran before analysis reuse was decided" >&2
+        exit 1
+    }
+done
+
+# The servers these checks started would otherwise outlive this script by their idle timeout.
 pkill -f "$out/bincore/VBCSCompiler" || true
 
 tar -C "$root/artifacts/atli" -czf "$root/artifacts/atli/$name.tar.gz" "$name"
