@@ -165,7 +165,18 @@ namespace Microsoft.CodeAnalysis.CompilerServer
                 Func<BuildResponse> func = () =>
                 {
                     var request = BuildProtocolUtil.GetRunRequest(buildRequest);
+                    var timer = AtliCompilerProfile.Enabled ? Stopwatch.StartNew() : null;
                     var response = compilerServerHost.RunCompilation(request, cancellationToken);
+                    if (timer != null)
+                    {
+                        timer.Stop();
+                        // MSBuild sends a project label instead of a unique csc request ID.
+                        // Never put a label in a path. Give those server-only samples their own IDs.
+                        var paired = Guid.TryParseExact(request.RequestId, "D", out var id);
+                        AtliCompilerProfile.Write(paired ? "server" : "unpaired", paired ? id.ToString() : Guid.NewGuid().ToString(), process =>
+                            $"runUs={timer.Elapsed.Ticks / 10} cpuUs={process.TotalProcessorTime.Ticks / 10} peakBytes={process.PeakWorkingSet64} {CachingMetadataReference.GetProfile()}");
+                    }
+
                     return response;
                 };
 

@@ -7,6 +7,8 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection.PortableExecutable;
+using System.Threading;
+using Microsoft.CodeAnalysis.CommandLine;
 using Microsoft.CodeAnalysis.InternalUtilities;
 using Microsoft.CodeAnalysis.PooledObjects;
 using Roslyn.Utilities;
@@ -15,10 +17,24 @@ namespace Microsoft.CodeAnalysis.CompilerServer
 {
     internal class MetadataAndSymbolCache
     {
-        // Store 500 entries -- Out of ~8.7M projects, only about 4,000 had more than 500 references
-        private const int CacheSize = 500;
+        // Several Atli projects have over 600 references. Keep the previous capacity available for comparisons.
+        private static readonly int s_capacity =
+            Environment.GetEnvironmentVariable("ATLI_METADATA_CACHE_SIZE") == "500" ? 500 : 1024;
+        private long _hits;
+        private long _insertions;
+        private long _duplicates;
+        private long _loadTicks;
         private readonly ConcurrentLruCache<FileKey, Metadata> _metadataCache =
-            new ConcurrentLruCache<FileKey, Metadata>(CacheSize);
+            new ConcurrentLruCache<FileKey, Metadata>(s_capacity);
+
+        internal string GetProfile()
+        {
+            // This LRU starts empty and never removes entries except to make room for an insertion.
+            var insertions = Interlocked.Read(ref _insertions);
+            var evictions = Math.Max(0, insertions - s_capacity);
+            var loadUs = (long)(Interlocked.Read(ref _loadTicks) * (1_000_000.0 / Stopwatch.Frequency));
+            return $"capacity={s_capacity} hits={Interlocked.Read(ref _hits)} insertions={insertions} evictions={evictions} duplicates={Interlocked.Read(ref _duplicates)} loadUs={loadUs}";
+        }
 
         private ModuleMetadata CreateModuleMetadata(string path, bool prefetchEntireImage)
         {
@@ -61,6 +77,11 @@ namespace Microsoft.CodeAnalysis.CompilerServer
             Metadata? metadata;
             if (fileKey.HasValue && _metadataCache.TryGetValue(fileKey.Value, out metadata) && metadata != null)
             {
+                if (AtliCompilerProfile.Enabled)
+                {
+                    Interlocked.Increment(ref _hits);
+                }
+
                 return metadata;
             }
 
@@ -73,15 +94,29 @@ namespace Microsoft.CodeAnalysis.CompilerServer
             else
             {
                 Debug.Assert(fileKey.HasValue);
+                var started = AtliCompilerProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
                 var primaryModule = CreateModuleMetadata(fullPath, prefetchEntireImage: false);
 
                 // Get all the modules, and load them. Create an assembly metadata.
                 var allModules = GetAllModules(primaryModule, Path.GetDirectoryName(fullPath)!);
                 Metadata result = AssemblyMetadata.Create(allModules);
 
-                result = _metadataCache.GetOrAdd(fileKey.Value, result);
+                var cached = _metadataCache.GetOrAdd(fileKey.Value, result);
+                if (AtliCompilerProfile.Enabled)
+                {
+                    Interlocked.Add(ref _loadTicks, Stopwatch.GetTimestamp() - started);
+                    if (ReferenceEquals(cached, result))
+                    {
+                        Interlocked.Increment(ref _insertions);
+                    }
+                    else
+                    {
+                        // A competing load installed the same key between TryGetValue and GetOrAdd.
+                        Interlocked.Increment(ref _duplicates);
+                    }
+                }
 
-                return result;
+                return cached;
             }
         }
 
@@ -112,6 +147,8 @@ namespace Microsoft.CodeAnalysis.CompilerServer
     internal sealed class CachingMetadataReference : PortableExecutableReference
     {
         private static readonly MetadataAndSymbolCache s_mdCache = new MetadataAndSymbolCache();
+
+        internal static string GetProfile() => s_mdCache.GetProfile();
 
         public new string FilePath { get; }
 

@@ -144,6 +144,28 @@ if ((jit_built * 10 > jit_sdk * 11)); then
     exit 1
 fi
 
+# Exercise the default metadata capacity and its rollback with separate servers.
+# Both requests on each server must be served, and the second must reuse metadata.
+for capacity in 1024 500; do
+    (
+        unset ATLI_METADATA_CACHE_SIZE
+        if [[ "$capacity" == 500 ]]; then export ATLI_METADATA_CACHE_SIZE=500; fi
+        export ATLI_COMPILER_PROFILE_DIR="$work/profile-$capacity"
+        mkdir "$ATLI_COMPILER_PROFILE_DIR"
+        for _ in 1 2; do
+            "$out/bincore/csc" -nologo -shared:"atli-profile-$$-$capacity" -keepalive:15 \
+                -deterministic "${references[@]}" -out:"$work/metadata.dll" "$work/ok.cs"
+        done
+        clients=("$ATLI_COMPILER_PROFILE_DIR"/*.client)
+        [[ "${#clients[@]}" == 2 ]]
+        for client in "${clients[@]}"; do
+            grep -q 'outcome=server ' "$client"
+            grep -q "capacity=$capacity " "${client%.client}.server"
+        done
+        grep -Eq 'hits=[1-9][0-9]* ' "$ATLI_COMPILER_PROFILE_DIR"/*.server
+    )
+done
+
 # A project built through the task and the compiler server, as MSBuild will use the toolset.
 mkdir "$work/app"
 cat >"$work/app/app.csproj" <<'PROJECT'

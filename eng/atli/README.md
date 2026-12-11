@@ -73,6 +73,55 @@ which is private, so the harness and the workflow that runs it live in the Atli 
 (`.NET · Measure Atli compiler`, described in its `docs/architecture/atli-compiler.md`). It builds a
 branch or tag of this fork with `build-compiler.sh dev` and times it against the pinned release.
 
+### Measuring the compiler server
+
+Build the candidate once with `eng/atli/build-compiler.sh dev`. Use a fresh private absolute
+directory for each run, writable by both client and server. Set the environment **before**
+starting the server. The following Linux smoke check takes an existing response file from a
+representative compilation. Run it in that project's working directory with its inputs present.
+Use a fresh pipe for each capacity. The client starts the server on demand.
+
+```bash
+set -euo pipefail
+# Set FORK to this checkout and RSP to the absolute path of the response file.
+source "$FORK/eng/atli/sdk.env"
+bin="$FORK/artifacts/atli/atli-compiler-$ATLI_SDK_VERSION-dev-linux-x64/bincore"
+for size in 500 1024; do
+  export ATLI_COMPILER_PROFILE_DIR="$(mktemp -d)" ATLI_METADATA_CACHE_SIZE="$size"
+  pipe="atli-profile-$$-$size"
+  for pass in 1 2; do
+    "$bin/csc" -noconfig -shared:"$pipe" -keepalive:15 @"$RSP"
+  done
+  python3 "$FORK/eng/atli/summarize-profile.py" "$ATLI_COMPILER_PROFILE_DIR"
+done
+```
+
+The server holds 1,024 metadata entries by default. Set `ATLI_METADATA_CACHE_SIZE=500` to use
+the earlier capacity for comparisons. Any other value keeps the default. Profiling is a
+separate opt-in. Leave `ATLI_COMPILER_PROFILE_DIR` unset during final wall-time measurements.
+When set, the compiler writes one `.client` and one `.server` file per shared request, joined by
+the existing request ID. A missing or unwritable directory silently drops measurements. Compare
+the client count to the number of shared csc invocations and investigate missing pairs.
+MSBuild contacts the server directly using project names. The server assigns fresh IDs to
+these samples and writes each to a separate `.unpaired` file. Check an MSBuild normal-verbosity
+log for `CompilerServer: server failed` to count those fallbacks. The summary's fallback count
+covers only csc invocations.
+
+- Client startup is approximate elapsed time from OS process start to the shared request.
+  Outside-run time subtracts server execution from the request round trip. It includes queueing,
+  connection, profile I/O and output handling. It excludes startup and process teardown. A fallback
+  records the failed attempt before local compilation. Compiler diagnostics returned by a working
+  server count as served. Non-shared invocations are excluded.
+- Server totals are cumulative per process. Insertions plus duplicate loads count successful
+  assembly loads. A duplicate means another load won the same cache key. Evictions count insertions
+  beyond capacity. Load time sums elapsed microseconds, including contention, across concurrent
+  assembly loads. CPU and peak working set cover the whole server through the sampled requests.
+
+For a decision, alternate capacities on identical cold and mixed-miss builds at normal concurrency
+using the same candidate compiler, cache state, inputs and verification seed. Compare generated
+files, binaries, symbols and diagnostics. Compare wall time, CPU, peak memory and open file count.
+The repeated single-project smoke check cannot predict savings across different projects.
+
 ## Building a release
 
 `eng/atli/build-compiler.sh` publishes the toolset for linux-x64 and writes

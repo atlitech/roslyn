@@ -24,6 +24,37 @@ namespace Microsoft.CodeAnalysis.CommandLine
     internal delegate int CompileFunc(string[] arguments, BuildPaths buildPaths, TextWriter textWriter, IAnalyzerAssemblyLoader analyzerAssemblyLoader);
     internal delegate Task<BuildResponse> CompileOnServerFunc(BuildRequest buildRequest, string pipeName, CancellationToken cancellationToken);
 
+    // One file per side of a shared request. Keep profile I/O out of compiler output
+    // and avoid a shared writer or a protocol change for this experiment.
+    internal static class AtliCompilerProfile
+    {
+        private static readonly string? s_directory = Environment.GetEnvironmentVariable("ATLI_COMPILER_PROFILE_DIR");
+        internal static readonly bool Enabled = !string.IsNullOrEmpty(s_directory);
+
+        internal static void Write(string role, string requestId, Func<Process, string> describe)
+        {
+            // Server request IDs come from the client. Never put arbitrary text into a file name.
+            if (!Enabled || !Guid.TryParseExact(requestId, "D", out var id))
+            {
+                return;
+            }
+
+            try
+            {
+                using var process = Process.GetCurrentProcess();
+                var data = describe(process);
+                var path = Path.Combine(s_directory!, $"{id:D}.{role}");
+                using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                using var writer = new StreamWriter(stream);
+                writer.WriteLine($"pid={process.Id} {data}");
+            }
+            catch (Exception)
+            {
+                // Missing or unwritable profile directories must never fail a compilation.
+            }
+        }
+    }
+
     internal readonly struct RunCompilationResult
     {
         internal static readonly RunCompilationResult Succeeded = new RunCompilationResult(CommonCompiler.Succeeded);
@@ -149,7 +180,21 @@ namespace Microsoft.CodeAnalysis.CommandLine
             {
                 pipeName = pipeName ?? BuildServerConnection.GetPipeName(buildPaths.ClientDirectory);
                 var libDirectory = Environment.GetEnvironmentVariable("LIB");
-                var serverResult = RunServerCompilation(textWriter, parsedArgs, buildPaths, libDirectory, pipeName, keepAliveOpt);
+                var requestId = Guid.NewGuid().ToString();
+                var started = AtliCompilerProfile.Enabled ? DateTime.UtcNow : default;
+                var timer = AtliCompilerProfile.Enabled ? Stopwatch.StartNew() : null;
+                var serverResult = RunServerCompilation(textWriter, parsedArgs, buildPaths, libDirectory, pipeName, keepAliveOpt, requestId);
+                if (timer != null)
+                {
+                    timer.Stop();
+                    var outcome = serverResult.HasValue ? "server" : "fallback";
+                    AtliCompilerProfile.Write("client", requestId, process =>
+                    {
+                        var startup = started - process.StartTime.ToUniversalTime();
+                        return $"outcome={outcome} startupUs={startup.Ticks / 10} requestUs={timer.Elapsed.Ticks / 10} cpuUs={process.TotalProcessorTime.Ticks / 10}";
+                    });
+                }
+
                 if (serverResult.HasValue)
                 {
                     Debug.Assert(serverResult.Value.RanOnServer);
@@ -206,7 +251,7 @@ namespace Microsoft.CodeAnalysis.CommandLine
         /// Runs the provided compilation on the server.  If the compilation cannot be completed on the server then null
         /// will be returned.
         /// </summary>
-        private RunCompilationResult? RunServerCompilation(TextWriter textWriter, List<string> arguments, BuildPaths buildPaths, string? libDirectory, string pipeName, string? keepAlive)
+        private RunCompilationResult? RunServerCompilation(TextWriter textWriter, List<string> arguments, BuildPaths buildPaths, string? libDirectory, string pipeName, string? keepAlive, string requestId)
         {
             BuildResponse buildResponse;
 
@@ -217,7 +262,6 @@ namespace Microsoft.CodeAnalysis.CommandLine
 
             try
             {
-                var requestId = Guid.NewGuid().ToString();
                 var buildRequestArguments = new List<string>(arguments);
                 CompilerOptionParseUtilities.PrependFeatureFlagFromEnvironment(buildRequestArguments, Environment.GetEnvironmentVariable, _logger.Log);
                 var buildRequest = BuildServerConnection.CreateBuildRequest(
